@@ -357,6 +357,9 @@ the editor, or to copy the paper number. This view is read-only.
   Automatic Invitations Now…, Remind Overdue Reviewers…, Nudge Unanswered
   Invitations…, Reload, Pause All Automation, Settings…, Journal and Role,
   Quit.
+  **Double-click** the icon to open Docket's window. A single click shows the
+  menu after a short pause (the time a double click takes, at most 0.4 s); a
+  right click shows it at once.
 - **Closing the main window does not quit**: Docket keeps running from the
   menu-bar icon, and automatic invitations keep being checked. Quit with ⌘Q
   or from the icon's menu.
