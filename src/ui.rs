@@ -280,7 +280,7 @@ impl App {
             "auto_login": cfg.auto_login, "viewer": cfg.viewer, "dock": cfg.dock,
             "automation": cfg.automation, "notify": cfg.notify, "invite_defaults": cfg.invite_defaults,
             "message_defaults": cfg.message_defaults, "table": cfg.table,
-            "open_at_login": creds::open_at_login(), "can_open_at_login": exe.to_string_lossy().contains(".app/Contents/MacOS/"),
+            "open_at_login": creds::open_at_login(), "can_open_at_login": cfg!(windows) || exe.to_string_lossy().contains(".app/Contents/MacOS/"),
             "folder": creds::config_dir(), "notes": self.notes_state(&Notes::load()),
         })
     }

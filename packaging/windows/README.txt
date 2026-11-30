@@ -12,19 +12,28 @@ Start
 2. Double-click docket.exe.
    The first time, Windows may say "Windows protected your PC": the program is
    not signed yet. Click "More info", then "Run anyway".
-3. A black window opens and Docket opens in your browser.
-   Keep the black window open while you work: closing it quits Docket.
-   (Minimizing it is fine.)
+3. Docket opens in your browser, and its icon (an orange "D") appears near the
+   clock. If you don't see it, click the small arrow (^) next to the clock;
+   you can drag the icon out of there to keep it visible.
 
-To open Docket again, double-click docket.exe again.
+Docket keeps running in the background when you close the browser tab:
+- click the icon to open Docket again in your browser
+  (double-clicking docket.exe again does the same);
+- right-click the icon for its menu: the automation status, Open Docket,
+  Pause All Automation, Quit Docket.
+
+To start Docket by itself when you log in to Windows: in Docket, Settings,
+General, tick "Open Docket at login". For the automatic invitations and
+PaperPlaza notes to run without you logging in each time, also tick
+"Log in automatically" in Settings, Accounts & data (it uses the password
+saved in Windows Credential Manager).
 
 What is different from the Mac version
 --------------------------------------
-- Docket runs in your browser, not in its own windows; there is no icon
-  near the clock yet.
-- Automatic invitations and PaperPlaza notes run only while the black window
-  is open.
-- "Open at login" and notifications are not available yet.
+- Docket runs in your browser, not in its own windows.
+- Automatic invitations and PaperPlaza notes run while Docket runs (icon near
+  the clock), and only once you are logged in.
+- No notifications yet.
 - The calendar shows the review and decision deadlines, not your own events.
 
 Where things are kept
@@ -38,8 +47,9 @@ Docket talks only to the PaperPlaza site you log in to.
 
 Remove Docket
 -------------
-Delete this folder and %APPDATA%\Docket, and remove the "Docket" entries in
-Credential Manager.
+Quit Docket (right-click its icon, Quit Docket), untick "Open Docket at
+login" in its settings if you ticked it, then delete this folder and
+%APPDATA%\Docket, and remove the "Docket" entries in Credential Manager.
 
 Problems
 --------

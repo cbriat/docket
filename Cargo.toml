@@ -25,6 +25,14 @@ tiny_http = "0.12.0"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
+# The icon near the clock (same libraries as the Mac menu-bar icon).
+tao = "0.37.2"
+tray-icon = { version = "0.26.1", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+
+# The icon of docket.exe (File Explorer, taskbar).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # The system keyring (GNOME Keyring, KWallet) over D-Bus, in pure Rust.
 [target.'cfg(target_os = "linux")'.dependencies]

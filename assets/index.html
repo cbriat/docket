@@ -1739,9 +1739,9 @@ async function settingsForm(tab, msg) {
     general: `
       ${NATIVE ? `<h3>Dock icon</h3><select id="sDock" style="width:auto">${opt("", c.dock, "While a window is open")}${opt("always", c.dock, "Always")}${opt("never", c.dock, "Never (menu bar only)")}</select>
         <div class="muted small">macOS shows Docket's menus only while it has a Dock icon; with “Never”, use the menu-bar icon.</div>` : ""}
-      <div class="${NOTMAC ? "hidden" : ""}"><h3>Start</h3>
-      <label class="inline"><input type="checkbox" id="sLogin" ${ck(c.open_at_login)} ${c.can_open_at_login || c.open_at_login ? "" : "disabled"}> Open Docket at login, in the menu bar</label>
-      <div class="muted small">${c.can_open_at_login ? "It logs in by itself with the password saved in the Keychain, so automatic invitations and site notes keep running." : "Only Docket.app can open at login (not the version started from a terminal)."}</div></div>
+      <div class="${LINUX ? "hidden" : ""}"><h3>Start</h3>
+      <label class="inline"><input type="checkbox" id="sLogin" ${ck(c.open_at_login)} ${c.can_open_at_login || c.open_at_login ? "" : "disabled"}> ${WIN ? "Open Docket at login, in the background (icon near the clock)" : "Open Docket at login, in the menu bar"}</label>
+      <div class="muted small">${c.can_open_at_login ? `With automatic login (Accounts &amp; data), it logs in by itself with the password saved in the ${VAULT}, so automatic invitations and site notes keep running.` : "Only Docket.app can open at login (not the version started from a terminal)."}</div></div>
       <div class="${NOTMAC ? "hidden" : ""}"><h3>Notifications</h3>
       <label class="inline"><input type="checkbox" id="sNInv" ${ck(c.notify.invitations)}> Automatic invitations</label>
       <label class="inline"><input type="checkbox" id="sNNotes" ${ck(c.notify.notes)}> Site notes sent or waiting for approval</label>

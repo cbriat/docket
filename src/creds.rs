@@ -191,14 +191,41 @@ fn login_item_path() -> PathBuf {
     dir.join(format!("{LOGIN_ITEM}.plist"))
 }
 
+/// Windows: the user's startup list (HKCU\…\Run), value "Docket".
+#[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// reg.exe without a console window flashing.
+#[cfg(windows)]
+fn reg(args: &[&str]) -> Result<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let st = std::process::Command::new("reg.exe").args(args).creation_flags(CREATE_NO_WINDOW).output()?;
+    Ok(st.status.success())
+}
+
 /// Docket opens at login.
 pub fn open_at_login() -> bool {
+    #[cfg(windows)]
+    if !cfg!(test) && std::env::var_os("DOCKET_CONFIG_DIR").is_none() {
+        return reg(&["query", RUN_KEY, "/v", "Docket"]).unwrap_or(false);
+    }
     login_item_path().exists()
 }
 
 /// Open Docket.app at login, in the menu bar only (`docket app --background`),
 /// or not. `exe` is Docket's program inside the app.
 pub fn set_open_at_login(on: bool, exe: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    if !cfg!(test) && std::env::var_os("DOCKET_CONFIG_DIR").is_none() {
+        if on {
+            let cmd = format!("\"{}\" --background", exe.display());
+            anyhow::ensure!(reg(&["add", RUN_KEY, "/v", "Docket", "/t", "REG_SZ", "/d", &cmd, "/f"])?, "could not add Docket to the startup list");
+        } else if open_at_login() {
+            anyhow::ensure!(reg(&["delete", RUN_KEY, "/v", "Docket", "/f"])?, "could not remove Docket from the startup list");
+        }
+        return Ok(());
+    }
     let path = login_item_path();
     if !on {
         if path.exists() {

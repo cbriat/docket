@@ -1,5 +1,11 @@
+// On Windows, docket.exe runs in the background with an icon near the clock:
+// no console window (the commands below attach to the console they are typed in).
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 #[cfg(target_os = "macos")]
 mod app;
+#[cfg(windows)]
+mod tray_win;
 mod creds;
 mod http;
 mod model;
@@ -27,7 +33,10 @@ Usage:
                               Start the app in your browser (default from a terminal)
   docket app [--background] [--trace DIR]
                               Start the app in its own windows (what Docket.app does);
-                              --background starts it in the menu bar only
+                              --background starts it in the menu bar only. On Windows:
+                              in the background with an icon near the clock (what
+                              double-clicking docket.exe does), opening the browser
+                              unless --background
   docket list [--trace DIR]      Log in from the terminal and print all reviews (read-only)
   docket run-schedules [--viewer] [--trace DIR]
                               Check the automatic invitations and send the site notes
@@ -42,9 +51,27 @@ Usage:
 to DIR, for troubleshooting. The files contain confidential review data.";
 
 fn main() {
+    // Typed in a console (Command Prompt, PowerShell): print there.
+    #[cfg(windows)]
+    let console = unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) != 0 };
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
+        // Started from File Explorer: no console, so say it in a message box.
+        #[cfg(windows)]
+        if !console {
+            message_box(&format!("{e:#}"));
+        }
         std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn message_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("Docket"));
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -58,7 +85,7 @@ fn run() -> Result<()> {
     let viewer = take_flag(&mut args, "--viewer");
     let background = take_flag(&mut args, "--background");
     match args.first().map(String::as_str) {
-        None if in_app_bundle() => windows(trace, background),
+        None if in_app_bundle() || cfg!(windows) => windows(trace, background),
         None | Some("ui") => ui::serve(trace, !no_browser),
         Some("app") => windows(trace, background),
         Some("list") => list(trace),
@@ -93,7 +120,12 @@ fn windows(trace: Option<PathBuf>, background: bool) -> Result<()> {
     app::run(trace, background)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn windows(trace: Option<PathBuf>, background: bool) -> Result<()> {
+    tray_win::run(trace, background)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn windows(trace: Option<PathBuf>, _background: bool) -> Result<()> {
     ui::serve(trace, true)
 }

@@ -75,14 +75,20 @@ passwords saved in the Keychain; answer *Always Allow*.
 Download `Docket-<version>-Windows-x64.zip` or
 `Docket-<version>-Linux-x64.tar.gz` from the
 [Releases](https://github.com/cbriat/docket/releases) page and unpack it.
-On Windows double-click `docket.exe`; on Linux run `./docket/docket`.
-Docket opens in your browser; keep its console or terminal open while you
-work. The README.txt inside explains the rest.
+Docket opens in your browser. The README.txt inside explains the rest.
 
-What differs from the Mac app: no windows of its own, menus or tray icon yet;
-automatic invitations and site notes run only while Docket is open; no open
-at login, notifications or calendar events (the calendar shows the
-deadlines).
+- **Windows**: double-click `docket.exe`. It runs in the background with an
+  icon near the clock (click it to open Docket in the browser; right-click
+  for the automation status, *Pause All Automation* and *Quit Docket*).
+  Starting `docket.exe` again opens the browser on the copy already running.
+  *Open Docket at login* (Settings → General) adds it to Windows' startup
+  list; with automatic login on, it logs in by itself, so automatic
+  invitations and site notes run in the background as on the Mac.
+- **Linux**: run `./docket/docket` and keep the terminal open while you work.
+
+What differs from the Mac app: no windows of its own; no notifications or
+calendar events (the calendar shows the deadlines); on Linux no icon and no
+open at login.
 
 |                 | Windows                     | Linux                         |
 |-----------------|-----------------------------|-------------------------------|
