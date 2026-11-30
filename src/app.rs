@@ -531,6 +531,9 @@ impl Shell {
         let webview = WebViewBuilder::new()
             .with_url(url)
             .with_devtools(cfg!(debug_assertions))
+            // A click in a window that is not in front (after taking a password from a
+            // password manager, …) acts at once instead of only bringing it to the front.
+            .with_accept_first_mouse(true)
             .with_ipc_handler(move |rq: wry::http::Request<String>| {
                 let _ = proxy.send_event(UserEvent::Ipc(id, rq.body().clone()));
             })

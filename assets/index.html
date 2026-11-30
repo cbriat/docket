@@ -147,7 +147,8 @@ i.mk.review { background: var(--accent); } i.mk.decision { background: var(--war
 .mc-grid button.d.on .dots i { box-shadow: 0 0 0 1.5px var(--accent-text); }
 .dots { display: flex; gap: 2px; height: 5px; margin-top: 2px; } .dots i { width: 5px; height: 5px; border-radius: 50%; }
 .mc-quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; } .mc-quick button { padding: 3px 8px; font-size: 12px; }
-.mc-info { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; max-height: 170px; overflow: auto; font-size: 12.5px; }
+/* A fixed height (about five deadlines, then it scrolls): hovering the days must not resize the dialog. */
+.mc-info { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; height: 150px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-color: var(--line) transparent; font-size: 12.5px; }
 .mc-info .ag { font-size: 12.5px; padding: 3px 0; }
 .calpanel { margin-top: 12px; }
 code { background: var(--chip); padding: 0 4px; border-radius: 4px; }
