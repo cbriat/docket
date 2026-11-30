@@ -43,6 +43,7 @@ your own account, on the same pages you use in the browser.
 ## Requirements
 
 - macOS 12 or later (built and tested on Apple silicon).
+- Windows 10 or 11 (64-bit), beta: the browser version (see *Windows*).
 - To build: [Rust](https://rustup.rs) 1.90 or later and the Xcode command
   line tools (`xcode-select --install`).
 - An account on one of the PaperCept sites above, with an Associate Editor
@@ -67,6 +68,24 @@ time: open it once, then go to System Settings → Privacy & Security and click
 *Open Anyway* (on macOS 14 and earlier, right-click → *Open* also works).
 After each rebuild or update, macOS asks once whether Docket may use the
 passwords saved in the Keychain; answer *Always Allow*.
+
+### Windows (beta)
+
+Download `Docket-<version>-Windows-x64.zip` from the
+[Releases](https://github.com/cbriat/docket/releases) page, unzip it and
+double-click `docket.exe`. Docket opens in your browser; keep its console
+window open while you work. The zip's README.txt explains the rest.
+
+What differs from the Mac app: no windows of its own, menus or tray icon yet;
+automatic invitations and site notes run only while Docket is open; no open
+at login, notifications or calendar events (the calendar shows the
+deadlines). Settings are in `%APPDATA%\Docket`, saved passwords in Windows
+Credential Manager. The program is not signed: Windows SmartScreen asks once
+(*More info* → *Run anyway*).
+
+The zip is built by GitHub Actions on a Windows machine
+(`.github/workflows/windows.yml`) on every push, and attached to each release
+when it is published.
 
 ## Getting started
 

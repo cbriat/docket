@@ -50,7 +50,7 @@ pub fn serve(trace: Option<PathBuf>, open_browser: bool) -> Result<()> {
     let url = start(trace)?;
     println!("Docket is running at\n  {url}\nKeep this window open while you work. Press Ctrl+C to quit.");
     if open_browser {
-        let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&url).spawn();
+        let _ = open_with_system(std::path::Path::new(&url), "open");
     }
     loop {
         std::thread::park();
@@ -888,7 +888,7 @@ impl App {
                 let dir = creds::config_dir();
                 std::fs::create_dir_all(&dir)?;
                 if !cfg!(test) {
-                    std::process::Command::new("open").arg(&dir).spawn()?;
+                    open_with_system(&dir, "open")?;
                 }
                 Ok(json!({}))
             }
@@ -1185,15 +1185,44 @@ pub fn reveal(path: &std::path::Path, how: &str) -> Result<Value> {
         path.to_path_buf()
     };
     if !cfg!(test) {
+        open_with_system(&path, how)?;
+    }
+    Ok(json!({"path": path}))
+}
+
+/// Open a web address, file or folder with the system: "open" (the default
+/// program), "preview" (Preview on macOS), "finder"/"downloads" (show it in
+/// the Finder or File Explorer).
+fn open_with_system(path: &std::path::Path, how: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let p = path.to_string_lossy().replace('"', "");
+        let mut c = std::process::Command::new("explorer.exe");
+        if matches!(how, "finder" | "downloads") {
+            c.raw_arg(format!("/select,\"{p}\""));
+        } else {
+            c.raw_arg(format!("\"{p}\""));
+        }
+        c.spawn().context("cannot run File Explorer")?;
+    }
+    #[cfg(target_os = "macos")]
+    {
         let mut c = std::process::Command::new("open");
         match how {
-            "preview" => c.args(["-a", "Preview"]).arg(&path),
-            "finder" | "downloads" => c.arg("-R").arg(&path),
-            _ => c.arg(&path),
+            "preview" => c.args(["-a", "Preview"]).arg(path),
+            "finder" | "downloads" => c.arg("-R").arg(path),
+            _ => c.arg(path),
         };
         c.spawn().context("cannot run 'open'")?;
     }
-    Ok(json!({"path": path}))
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let target = if matches!(how, "finder" | "downloads") { path.parent().unwrap_or(path) } else { path };
+        std::process::Command::new("xdg-open").arg(target).spawn().context("cannot run 'xdg-open'")?;
+    }
+    let _ = how;
+    Ok(())
 }
 
 /// A free name in ~/Downloads ("name.pdf", "name 2.pdf", …).
@@ -1202,8 +1231,7 @@ fn unique_download(name: &str) -> Result<PathBuf> {
     if name.is_empty() {
         bail!("no file name");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).context("no home folder")?;
-    let dir = if cfg!(test) { creds::files_dir() } else { home.join("Downloads") };
+    let dir = if cfg!(test) { creds::files_dir() } else { creds::home().join("Downloads") };
     std::fs::create_dir_all(&dir)?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((a, b)) if !a.is_empty() => (a.to_string(), format!(".{b}")),

@@ -171,11 +171,22 @@ impl Config {
 /// Label of the login item that opens Docket at login (in the menu bar).
 const LOGIN_ITEM: &str = "local.docket.Docket.login";
 
+/// The user's home folder (USERPROFILE on Windows).
+pub fn home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A Windows folder from its variable (APPDATA, LOCALAPPDATA), else in the home folder.
+fn windows_dir(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home().join(fallback))
+}
+
 fn login_item_path() -> PathBuf {
     let dir = if cfg!(test) || std::env::var_os("DOCKET_CONFIG_DIR").is_some() {
         config_dir().join("LaunchAgents")
     } else {
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Library/LaunchAgents")
+        home().join("Library/LaunchAgents")
     };
     dir.join(format!("{LOGIN_ITEM}.plist"))
 }
@@ -194,6 +205,9 @@ pub fn set_open_at_login(on: bool, exe: &std::path::Path) -> Result<()> {
             std::fs::remove_file(&path)?;
         }
         return Ok(());
+    }
+    if cfg!(windows) && !cfg!(test) {
+        anyhow::bail!("opening at login is not available on Windows yet");
     }
     if !exe.to_string_lossy().contains(".app/Contents/MacOS/") && !cfg!(test) {
         anyhow::bail!("only Docket.app can open at login (not the program started from a terminal)");
@@ -244,13 +258,23 @@ pub fn files_dir() -> PathBuf {
     if cfg!(test) || std::env::var_os("DOCKET_CONFIG_DIR").is_some() {
         return config_dir().join("files");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") { home.join("Library/Caches/Docket/files") } else { home.join(".cache/docket/files") }
+    if cfg!(windows) {
+        windows_dir("LOCALAPPDATA", "AppData/Local").join("Docket").join("files")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Caches/Docket/files")
+    } else {
+        home().join(".cache/docket/files")
+    }
 }
 
 fn dir_named(mac: &str, other: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") { home.join("Library/Application Support").join(mac) } else { home.join(".config").join(other) }
+    if cfg!(windows) {
+        windows_dir("APPDATA", "AppData/Roaming").join(mac)
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support").join(mac)
+    } else {
+        home().join(".config").join(other)
+    }
 }
 
 /// Move the settings and schedules saved under the old name, once.
@@ -359,17 +383,46 @@ pub fn delete_password(login_id: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+/// On Windows: Windows Credential Manager ("Docket" entries).
+#[cfg(windows)]
+pub fn get_password(login_id: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    keyring::Entry::new(SERVICE, login_id).ok()?.get_password().ok()
+}
+
+#[cfg(windows)]
+pub fn set_password(login_id: &str, password: &str) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    keyring::Entry::new(SERVICE, login_id)?.set_password(password)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn delete_password(login_id: &str) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    match keyring::Entry::new(SERVICE, login_id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn get_password(_login_id: &str) -> Option<String> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn set_password(_login_id: &str, _password: &str) -> Result<()> {
-    anyhow::bail!("saving the password is only supported on macOS")
+    anyhow::bail!("saving the password is not supported on this system yet")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn delete_password(_login_id: &str) -> Result<()> {
     Ok(())
 }

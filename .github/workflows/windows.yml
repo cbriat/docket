@@ -1,0 +1,68 @@
+# Builds Docket for Windows (the browser version) on a Windows machine:
+# - on every push: runs the tests and builds, the zip is kept with the run;
+# - when a release is published on GitHub: also attaches the zip to it.
+name: Windows
+
+on:
+  push:
+    paths-ignore: ["**.md"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # Compiler errors are repeated as one annotation, readable on the run's page.
+      - name: Test
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee test.log || {
+            msg=$(grep -E -A12 '^(error|failures:|---- )' test.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo test::$msg"
+            exit 1
+          }
+
+      - name: Build
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=docket
+        run: |
+          set -o pipefail
+          cargo build --release --locked 2>&1 | tee build.log || {
+            msg=$(grep -E -A12 '^error' build.log | head -150 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo build::$msg"
+            exit 1
+          }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist/Docket | Out-Null
+          Copy-Item target/release/docket.exe, packaging/windows/README.txt, LICENSE dist/Docket/
+          $zip = "dist/Docket-$v-Windows-x64.zip"
+          Compress-Archive -Path dist/Docket -DestinationPath $zip
+          "ZIP=$zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Docket-Windows-x64
+          path: dist/*.zip
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "$ZIP" --clobber
