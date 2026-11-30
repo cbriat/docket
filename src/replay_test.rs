@@ -815,7 +815,12 @@ fn workspace_settings_are_reset() {
     std::fs::create_dir_all(&tmp).unwrap();
     for e in std::fs::read_dir(&dir).unwrap().flatten() {
         if e.file_name() != "Workspace.html" {
+            #[cfg(unix)]
             std::os::unix::fs::symlink(e.path(), tmp.join(e.file_name())).unwrap();
+            #[cfg(not(unix))]
+            if e.path().is_file() {
+                std::fs::copy(e.path(), tmp.join(e.file_name())).unwrap();
+            }
         }
     }
     let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/Workspace.html")).unwrap()).0.into_owned();
