@@ -367,8 +367,13 @@ impl App {
                 cfg.set_login(&site, &id);
                 cfg.viewer = viewer;
                 creds::save_config(&cfg)?;
+                // A password that cannot be saved (no keyring running on Linux, …)
+                // does not undo the login: the page says so.
+                let mut warning = None;
                 if !saved && input.get("remember").and_then(Value::as_bool).unwrap_or(false) {
-                    creds::set_password(&account, &pw)?;
+                    if let Err(e) = creds::set_password(&account, &pw) {
+                        warning = Some(format!("Logged in, but the password could not be saved: {e:#}"));
+                    }
                 }
                 self.session = Some(session);
                 self.papers.clear();
@@ -378,7 +383,11 @@ impl App {
                 self.last_count = None;
                 self.cands.clear();
                 self.dates.clear();
-                Ok(self.state())
+                let mut st = self.state();
+                if let (Some(w), Some(o)) = (warning, st.as_object_mut()) {
+                    o.insert("warning".into(), json!(w));
+                }
+                Ok(st)
             }
             "journal" => {
                 let code = s("code");

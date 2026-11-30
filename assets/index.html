@@ -311,12 +311,15 @@ async function api(name, data = {}, busyMsg) {
 // In the app (its own windows), the page talks to the window manager; in a
 // browser the same features open as dialogs in this page.
 const NATIVE = !!(window.ipc && window.ipc.postMessage);
-// Docket on Windows (the browser version): other names for the password store and the file manager.
+// Docket on Windows or Linux (the browser version): other names for the password
+// store and the file manager, and no Mac-only settings.
 const WIN = /Windows/i.test(navigator.userAgent);
-const VAULT = WIN ? "Windows Credential Manager" : "Keychain";
-const FILER = WIN ? "File Explorer" : "Finder";
-if (WIN) {
-  $("rememberLabel").textContent = "Save the password in Windows Credential Manager";
+const LINUX = !WIN && /Linux|X11|CrOS/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
+const NOTMAC = WIN || LINUX;
+const VAULT = WIN ? "Windows Credential Manager" : LINUX ? "system keyring" : "Keychain";
+const FILER = WIN ? "File Explorer" : LINUX ? "file manager" : "Finder";
+if (NOTMAC) {
+  $("rememberLabel").textContent = `Save the password in the ${WIN ? "Windows Credential Manager" : "system keyring"}`;
   $("btnCal").title = "Calendar";
 }
 const PARAMS = new URLSearchParams(location.search);
@@ -433,7 +436,7 @@ function fillSiteLogin() {
   const x = (S.sites || []).find((y) => y.host === $("site").value) || {};
   $("loginId").value = x.login_id || "";
   $("password").value = "";
-  $("password").placeholder = x.has_saved_password ? `Saved in ${WIN ? "Windows" : "the Keychain"} — leave empty` : "";
+  $("password").placeholder = x.has_saved_password ? `Saved in ${WIN ? "Windows" : LINUX ? "the keyring" : "the Keychain"} — leave empty` : "";
   $("btnForget").classList.toggle("hidden", !x.has_saved_password);
 }
 $("site").onchange = fillSiteLogin;
@@ -444,6 +447,7 @@ $("btnLogin").onclick = async () => {
     S = await api("login", { site: $("site").value, login_id: $("loginId").value.trim(), password: $("password").value, remember: $("remember").checked, viewer: $("viewerMode").checked }, "Logging in…");
     $("password").value = "";
     renderHeader();
+    if (S.warning) say(S.warning);
     await afterLogin();
   } catch (e) { $("loginErr").textContent = e.message; }
 };
@@ -1659,7 +1663,7 @@ async function setAllSchedules(state) {
 async function exportSettings() {
   try {
     const j = await api("settings_export", {}, "Exporting the settings…");
-    say(`Saved as ${j.path} (shown in the ${FILER}).\n\nIt contains your logins and PINs for each site, your journal and role choices, your message templates and signature, your automatic invitations and thank-you notes (with who was already thanked). Passwords are not included: they stay in this ${WIN ? "PC's Credential Manager" : "Mac's Keychain"}, and on the other computer you type each one once.\n\nKeep this file private. On the other computer: File → Import Settings… in Docket.`);
+    say(`Saved as ${j.path} (shown in the ${FILER}).\n\nIt contains your logins and PINs for each site, your journal and role choices, your message templates and signature, your automatic invitations and thank-you notes (with who was already thanked). Passwords are not included: they stay in this ${WIN ? "PC's Credential Manager" : LINUX ? "computer's keyring" : "Mac's Keychain"}, and on the other computer you type each one once.\n\nKeep this file private. On the other computer: File → Import Settings… in Docket.`);
   } catch (e) { say(e.message); }
 }
 
@@ -1734,10 +1738,10 @@ async function settingsForm(tab, msg) {
     general: `
       ${NATIVE ? `<h3>Dock icon</h3><select id="sDock" style="width:auto">${opt("", c.dock, "While a window is open")}${opt("always", c.dock, "Always")}${opt("never", c.dock, "Never (menu bar only)")}</select>
         <div class="muted small">macOS shows Docket's menus only while it has a Dock icon; with “Never”, use the menu-bar icon.</div>` : ""}
-      <div class="${WIN ? "hidden" : ""}"><h3>Start</h3>
+      <div class="${NOTMAC ? "hidden" : ""}"><h3>Start</h3>
       <label class="inline"><input type="checkbox" id="sLogin" ${ck(c.open_at_login)} ${c.can_open_at_login || c.open_at_login ? "" : "disabled"}> Open Docket at login, in the menu bar</label>
       <div class="muted small">${c.can_open_at_login ? "It logs in by itself with the password saved in the Keychain, so automatic invitations and site notes keep running." : "Only Docket.app can open at login (not the version started from a terminal)."}</div></div>
-      <div class="${WIN ? "hidden" : ""}"><h3>Notifications</h3>
+      <div class="${NOTMAC ? "hidden" : ""}"><h3>Notifications</h3>
       <label class="inline"><input type="checkbox" id="sNInv" ${ck(c.notify.invitations)}> Automatic invitations</label>
       <label class="inline"><input type="checkbox" id="sNNotes" ${ck(c.notify.notes)}> Site notes sent or waiting for approval</label>
       <label class="inline"><input type="checkbox" id="sNProb" ${ck(c.notify.problems)}> Problems</label></div>
@@ -2101,7 +2105,7 @@ function accessNote(small) {
   if (calStatus === "ask") return `<div class="small muted cal-access">${small ? "" : "Your own events (from the Calendar app) can show here too. "}<button type="button" class="link small" data-calask>${small ? "Show my calendar's events too…" : "Allow access to my calendar…"}</button></div>`;
   if (calStatus === "asking") return `<div class="small muted cal-access">Answer macOS's question about the calendar…</div>`;
   if (calStatus === "denied") return `<div class="small muted cal-access">Docket may not read your calendar. To show your events, allow it in System Settings → Privacy &amp; Security → Calendars${small ? "" : ", then close this window and open it again"}.</div>`;
-  if (calStatus === "unavailable" && !small) return `<div class="small muted cal-access">${WIN ? "Your own calendar's events are not shown on Windows yet: only the deadlines." : "Your own events show in Docket.app (not when Docket runs from a terminal)."}</div>`;
+  if (calStatus === "unavailable" && !small) return `<div class="small muted cal-access">${NOTMAC ? `Your own calendar's events are not shown on ${WIN ? "Windows" : "Linux"} yet: only the deadlines.` : "Your own events show in Docket.app (not when Docket runs from a terminal)."}</div>`;
   return "";
 }
 // One day's deadlines and events, for the side list and the small calendars.

@@ -43,7 +43,8 @@ your own account, on the same pages you use in the browser.
 ## Requirements
 
 - macOS 12 or later (built and tested on Apple silicon).
-- Windows 10 or 11 (64-bit), beta: the browser version (see *Windows*).
+- Windows 10 or 11 (64-bit), or Linux (x86-64, glibc 2.35+), beta: the browser
+  version (see *Windows and Linux*).
 - To build: [Rust](https://rustup.rs) 1.90 or later and the Xcode command
   line tools (`xcode-select --install`).
 - An account on one of the PaperCept sites above, with an Associate Editor
@@ -69,22 +70,32 @@ time: open it once, then go to System Settings → Privacy & Security and click
 After each rebuild or update, macOS asks once whether Docket may use the
 passwords saved in the Keychain; answer *Always Allow*.
 
-### Windows (beta)
+### Windows and Linux (beta)
 
-Download `Docket-<version>-Windows-x64.zip` from the
-[Releases](https://github.com/cbriat/docket/releases) page, unzip it and
-double-click `docket.exe`. Docket opens in your browser; keep its console
-window open while you work. The zip's README.txt explains the rest.
+Download `Docket-<version>-Windows-x64.zip` or
+`Docket-<version>-Linux-x64.tar.gz` from the
+[Releases](https://github.com/cbriat/docket/releases) page and unpack it.
+On Windows double-click `docket.exe`; on Linux run `./docket/docket`.
+Docket opens in your browser; keep its console or terminal open while you
+work. The README.txt inside explains the rest.
 
 What differs from the Mac app: no windows of its own, menus or tray icon yet;
 automatic invitations and site notes run only while Docket is open; no open
 at login, notifications or calendar events (the calendar shows the
-deadlines). Settings are in `%APPDATA%\Docket`, saved passwords in Windows
-Credential Manager. The program is not signed: Windows SmartScreen asks once
-(*More info* → *Run anyway*).
+deadlines).
 
-The zip is built by GitHub Actions on a Windows machine
-(`.github/workflows/windows.yml`) on every push, and attached to each release
+|                 | Windows                     | Linux                         |
+|-----------------|-----------------------------|-------------------------------|
+| Settings        | `%APPDATA%\Docket`          | `~/.config/docket`            |
+| Saved passwords | Windows Credential Manager  | system keyring (GNOME Keyring, KWallet) |
+| Downloaded PDFs | `%LOCALAPPDATA%\Docket\files` | `~/.cache/docket/files`        |
+
+On Windows the program is not signed: SmartScreen asks once (*More info* →
+*Run anyway*). On Linux it can also be built from source: install
+[Rust](https://rustup.rs) and a C compiler, then `cargo build --release`.
+
+Both are built by GitHub Actions on Windows and Ubuntu machines
+(`.github/workflows/builds.yml`) on every push, and attached to each release
 when it is published.
 
 ## Getting started

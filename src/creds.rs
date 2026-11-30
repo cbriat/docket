@@ -206,8 +206,8 @@ pub fn set_open_at_login(on: bool, exe: &std::path::Path) -> Result<()> {
         }
         return Ok(());
     }
-    if cfg!(windows) && !cfg!(test) {
-        anyhow::bail!("opening at login is not available on Windows yet");
+    if !cfg!(target_os = "macos") && !cfg!(test) {
+        anyhow::bail!("opening at login is only available in the Mac app for now");
     }
     if !exe.to_string_lossy().contains(".app/Contents/MacOS/") && !cfg!(test) {
         anyhow::bail!("only Docket.app can open at login (not the program started from a terminal)");
@@ -383,8 +383,9 @@ pub fn delete_password(login_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// On Windows: Windows Credential Manager ("Docket" entries).
-#[cfg(windows)]
+/// On Windows: Windows Credential Manager ("Docket" entries); on Linux: the
+/// system keyring (Secret Service: GNOME Keyring, KWallet).
+#[cfg(any(windows, target_os = "linux"))]
 pub fn get_password(login_id: &str) -> Option<String> {
     if cfg!(test) {
         return None;
@@ -392,7 +393,7 @@ pub fn get_password(login_id: &str) -> Option<String> {
     keyring::Entry::new(SERVICE, login_id).ok()?.get_password().ok()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn set_password(login_id: &str, password: &str) -> Result<()> {
     if cfg!(test) {
         return Ok(());
@@ -401,7 +402,7 @@ pub fn set_password(login_id: &str, password: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn delete_password(login_id: &str) -> Result<()> {
     if cfg!(test) {
         return Ok(());
@@ -412,17 +413,17 @@ pub fn delete_password(login_id: &str) -> Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn get_password(_login_id: &str) -> Option<String> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn set_password(_login_id: &str, _password: &str) -> Result<()> {
     anyhow::bail!("saving the password is not supported on this system yet")
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn delete_password(_login_id: &str) -> Result<()> {
     Ok(())
 }
