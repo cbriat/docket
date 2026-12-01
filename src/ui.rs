@@ -359,6 +359,37 @@ impl App {
         );
     }
 
+    /// Names of an automatic-invitation list invited by hand (from the table or
+    /// any invitation window): the list records them as invited today, so the
+    /// schedule counts them as its own and never invites them again.
+    fn mark_queued_invited(&mut self, paper: &Paper, results: &[crate::model::InviteResult]) {
+        let Some(session) = self.session.as_ref() else { return };
+        let (site, journal) = (session.site().to_string(), session.journal.as_ref().map(|j| j.code.clone()).unwrap_or_default());
+        let today = chrono::Local::now().date_naive();
+        let mut store = Store::load();
+        let mut changed = false;
+        for sch in store.schedules.iter_mut().filter(|x| x.site == site && x.journal == journal && same_id(&x.paper_id, &paper.id) && x.state != State::Done) {
+            let mut names = Vec::new();
+            for r in results.iter().filter(|r| r.ok) {
+                if let Some(b) = sch.queue.iter_mut().find(|b| b.pin == r.pin && b.invited_on.is_none()) {
+                    b.invited_on = Some(today);
+                    b.skipped = None;
+                    names.push(b.name.clone());
+                }
+            }
+            if !names.is_empty() {
+                sch.log.push(scheduler::LogLine { at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), text: format!("Invited by hand: {}", names.join(", ")) });
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = store.save() {
+                crate::activity::add(&site, &journal, &paper.number, "problem", "", &format!("could not record the invitations in the automatic invitations: {e:#}"), false);
+            }
+            self.store = store;
+        }
+    }
+
     /// The list as the page shows it (answer to "load").
     fn listing(&self, reviewer: bool, warnings: &[String]) -> Value {
         if reviewer {
@@ -674,6 +705,7 @@ impl App {
                 let opts: InviteOptions = serde_json::from_value(input.get("options").cloned().unwrap_or(json!({})))?;
                 let session = self.session.as_mut().context("not logged in")?;
                 let results = session.with_relogin(|x| x.request_reviews(&paper, &pins, &opts))?;
+                self.mark_queued_invited(&paper, &results);
                 if let Some((_, all)) = self.cands.get_mut(&paper.id) {
                     for r in results.iter().filter(|r| r.ok) {
                         if let Some(c) = all.iter_mut().find(|c| c.pin == r.pin) {
@@ -688,6 +720,20 @@ impl App {
             }
             "schedules" => {
                 self.store = Store::load();
+                Ok(json!({"schedules": self.store.schedules}))
+            }
+            "queue_remove" => {
+                let id = input.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let pin = s("pin");
+                self.store = Store::load();
+                let sch = self.store.schedules.iter_mut().find(|x| x.id == id).context("that schedule no longer exists")?;
+                let i = sch.queue.iter().position(|b| b.pin == pin).context("that name is no longer in the list")?;
+                if sch.queue.len() == 1 {
+                    bail!("this is the last name in the list: delete the automatic invitations instead");
+                }
+                let b = sch.queue.remove(i);
+                sch.log.push(scheduler::LogLine { at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(), text: format!("Removed {} from the list", b.name) });
+                self.store.save()?;
                 Ok(json!({"schedules": self.store.schedules}))
             }
             "schedule_save" => {

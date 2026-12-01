@@ -5,10 +5,12 @@
 //! the current version: accepted (confirmed, received, submitted), lost
 //! (declined, canceled) and pending (anything else). It then invites the next
 //! names from the list so that accepted + pending reaches `at_once`, and stops
-//! once `needed` reviewers have accepted. Optionally, an invitation sent by the
-//! scheduler that is still unanswered after `no_answer_days` is canceled and
-//! replaced. Reviews requested by hand count toward the totals but are never
-//! canceled by the scheduler.
+//! once `needed` reviewers have accepted. Optionally, an invitation from the
+//! list (sent automatically or by hand) still unanswered after
+//! `no_answer_days` stops counting as invited, so the next name is invited.
+//! Docket never cancels a review request: that one stays open on PaperPlaza
+//! (an acceptance still counts) until the editor cancels it. Reviews
+//! requested by hand for names not in the list count toward the totals.
 
 use crate::creds;
 use crate::model::{InviteOptions, Paper, Review};
@@ -28,6 +30,10 @@ pub struct Backup {
     /// Why this name could not be invited; it is skipped until the list is edited.
     #[serde(default)]
     pub skipped: Option<String>,
+    /// Already noted as unanswered after the no-answer delay (the next name
+    /// was invited in its place).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,8 +177,9 @@ impl Store {
         let queue: Vec<Backup> = queue
             .into_iter()
             .map(|(pin, name)| {
-                let invited_on = old.as_ref().and_then(|o| o.queue.iter().find(|b| b.pin == pin)).and_then(|b| b.invited_on);
-                Backup { pin, name, invited_on, skipped: None }
+                let before = old.as_ref().and_then(|o| o.queue.iter().find(|b| b.pin == pin));
+                let invited_on = before.and_then(|b| b.invited_on);
+                Backup { pin, name, invited_on, skipped: None, unanswered: before.is_some_and(|b| b.unanswered) }
             })
             .collect();
         if let Some(o) = &old {
@@ -246,8 +253,9 @@ fn classify(state: &str) -> Class {
 pub struct Decision {
     pub counts: Counts,
     pub done: bool,
-    /// Unanswered invitations from this schedule, past the no-answer delay.
-    pub cancel: Vec<Review>,
+    /// Invitations to names of the list still unanswered past the no-answer
+    /// delay: they no longer count as invited (nothing is canceled).
+    pub stale: Vec<Review>,
     pub invite: Vec<Backup>,
     /// More acceptances are needed than the list can still provide.
     pub short_by: u32,
@@ -257,7 +265,7 @@ pub struct Decision {
 pub fn decide(s: &Schedule, version: &str, reviews: &[Review], today: NaiveDate) -> Decision {
     let cur: Vec<&Review> = reviews.iter().filter(|r| r.from_submission.is_empty() && (version.is_empty() || r.version == version)).collect();
     let mut counts = Counts::default();
-    let mut cancel = Vec::new();
+    let mut stale = Vec::new();
     for r in &cur {
         match classify(&r.state) {
             Class::Accepted => counts.accepted += 1,
@@ -267,23 +275,23 @@ pub fn decide(s: &Schedule, version: &str, reviews: &[Review], today: NaiveDate)
                 let ours = s.queue.iter().find(|b| b.pin == r.pin).and_then(|b| b.invited_on);
                 if let (Some(days), Some(on)) = (s.no_answer_days, ours) {
                     if (today - on).num_days() >= days as i64 {
-                        cancel.push((*r).clone());
+                        stale.push((*r).clone());
                     }
                 }
             }
         }
     }
     if counts.accepted >= s.needed {
-        return Decision { counts, done: true, cancel: Vec::new(), invite: Vec::new(), short_by: 0 };
+        return Decision { counts, done: true, stale: Vec::new(), invite: Vec::new(), short_by: 0 };
     }
-    let active = counts.accepted + counts.pending - cancel.len() as u32;
+    let active = counts.accepted + counts.pending - stale.len() as u32;
     let slots = s.at_once.saturating_sub(active) as usize;
     let fresh: Vec<&Backup> = s.queue.iter().filter(|b| b.invited_on.is_none() && b.skipped.is_none() && !cur.iter().any(|r| r.pin == b.pin)).collect();
     let invite: Vec<Backup> = fresh.iter().take(slots).map(|b| (*b).clone()).collect();
     let left = (fresh.len() - invite.len()) as u32;
     let reachable = active + invite.len() as u32 + left;
     let short_by = s.needed.saturating_sub(reachable);
-    Decision { counts, done: false, cancel, invite, short_by }
+    Decision { counts, done: false, stale, invite, short_by }
 }
 
 /// Check every active schedule (or only `only`). Returns one line per schedule.
@@ -319,7 +327,7 @@ pub fn run(session: &mut Session, store: &mut Store, only: Option<u64>) -> Vec<S
 
 /// What checking every active schedule would do now, one line per schedule,
 /// without sending anything or changing the schedules. The second value is
-/// true when at least one invitation or cancellation would be sent.
+/// true when at least one invitation would be sent.
 pub fn preview(session: &mut Session, store: &Store) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let mut any = false;
@@ -330,14 +338,14 @@ pub fn preview(session: &mut Session, store: &Store) -> (Vec<String>, bool) {
             Ok((_, d)) if d.done => format!("finished, {} of {} accepted", d.counts.accepted, s.needed),
             Ok((_, d)) => {
                 let mut parts = Vec::new();
-                if !d.cancel.is_empty() {
-                    let names = d.cancel.iter().map(|r| r.reviewer.as_str()).collect::<Vec<_>>().join(", ");
-                    parts.push(format!("cancel the unanswered invitation of {names}"));
-                }
                 if !d.invite.is_empty() {
                     parts.push(format!("invite {}", d.invite.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")));
                 }
                 any |= !parts.is_empty();
+                let fresh_stale: Vec<&str> = d.stale.iter().filter(|r| !s.queue.iter().any(|b| b.pin == r.pin && b.unanswered)).map(|r| r.reviewer.as_str()).collect();
+                if !fresh_stale.is_empty() {
+                    parts.push(format!("no answer from {} (not canceled)", fresh_stale.join(", ")));
+                }
                 let c = &d.counts;
                 let tally = format!("{} accepted, {} awaiting an answer", c.accepted, c.pending);
                 if parts.is_empty() { format!("nothing to send ({tally})") } else { format!("{} ({tally})", parts.join("; ")) }
@@ -373,28 +381,17 @@ fn run_one(session: &mut Session, s: &mut Schedule) -> Result<String> {
         return Ok(format!("finished ({tally})"));
     }
     let mut problems = Vec::new();
-    let mut failed_cancels = 0;
-    for r in &d.cancel {
-        let days = s.no_answer_days.unwrap_or(0);
-        if viewer {
-            s.note(format!("Viewer mode — would cancel the unanswered invitation of {} (more than {days} days)", r.reviewer));
-            continue;
+    // Unanswered past the delay: noted once; the request stays open on PaperPlaza.
+    let days = s.no_answer_days.unwrap_or(0);
+    for r in &d.stale {
+        let Some(i) = s.queue.iter().position(|b| b.pin == r.pin && !b.unanswered) else { continue };
+        if !viewer {
+            s.queue[i].unanswered = true;
         }
-        match session.with_relogin(|x| x.cancel_review(r)) {
-            Ok(_) => {
-                s.note(format!("Canceled the invitation of {}: no answer after {days} days", r.reviewer));
-                s.activity("cancellation", &r.reviewer, &format!("canceled the unanswered invitation (no answer after {days} days)"), true);
-            }
-            Err(e) => {
-                failed_cancels += 1;
-                problems.push(format!("could not cancel {}: {e:#}", r.reviewer));
-                s.note(format!("Could not cancel the invitation of {}: {e:#}", r.reviewer));
-                s.activity("cancellation", &r.reviewer, &format!("could not cancel the invitation: {e:#}"), false);
-            }
-        }
+        s.note(format!("No answer from {} after {days} days: the next name is invited (the request stays open on PaperPlaza; cancel it there if you wish)", r.reviewer));
+        s.activity("invitation", &r.reviewer, &format!("no answer after {days} days; the next name is invited (not canceled)"), true);
     }
-    let n = d.invite.len().saturating_sub(failed_cancels);
-    let invite = &d.invite[..n];
+    let invite = &d.invite[..];
     let mut sent = 0;
     if !invite.is_empty() {
         let names = invite.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -528,7 +525,7 @@ mod tests {
             needed,
             at_once,
             no_answer_days: None,
-            queue: pins.iter().map(|p| Backup { pin: p.to_string(), name: format!("R{p}"), invited_on: None, skipped: None }).collect(),
+            queue: pins.iter().map(|p| Backup { pin: p.to_string(), name: format!("R{p}"), invited_on: None, skipped: None, unanswered: false }).collect(),
             state: State::Active,
             problem: None,
             last_check: None,
@@ -583,7 +580,7 @@ mod tests {
         let s = sched(2, 3, &["1", "2", "3"]);
         let reviews = [review("1", "1", "Confirmed on November 2, 2026"), review("2", "1", "Received on November 20, 2026*")];
         let d = decide(&s, "1", &reviews, day(2026, 11, 3));
-        assert!(d.done && d.invite.is_empty() && d.cancel.is_empty());
+        assert!(d.done && d.invite.is_empty() && d.stale.is_empty());
     }
 
     #[test]
@@ -597,18 +594,18 @@ mod tests {
     }
 
     #[test]
-    fn unanswered_invitations_are_replaced_only_if_ours() {
+    fn unanswered_invitations_stop_counting_only_if_ours() {
         let mut s = sched(1, 1, &["1", "2"]);
         s.no_answer_days = Some(7);
         s.queue[0].invited_on = Some(day(2026, 10, 20));
         let reviews = [review("1", "1", "Requested on October 20, 2026"), review("50", "1", "Requested on October 1, 2026")];
         let d = decide(&s, "1", &reviews, day(2026, 11, 3));
-        assert_eq!(d.cancel.iter().map(|r| r.pin.as_str()).collect::<Vec<_>>(), ["1"], "the hand-made request 50 is never canceled");
+        assert_eq!(d.stale.iter().map(|r| r.pin.as_str()).collect::<Vec<_>>(), ["1"], "the request 50, not from the list, always counts");
         assert!(d.invite.is_empty(), "50 is still pending, so the single slot stays taken");
         let d = decide(&s, "1", &reviews[..1], day(2026, 11, 3));
         assert_eq!(pins(&d), ["2"]);
         let d = decide(&s, "1", &reviews[..1], day(2026, 10, 26));
-        assert!(d.cancel.is_empty() && d.invite.is_empty(), "not yet 7 days");
+        assert!(d.stale.is_empty() && d.invite.is_empty(), "not yet 7 days");
     }
 
     #[test]

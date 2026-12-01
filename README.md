@@ -147,7 +147,9 @@ even when the status filter hides all of them; opened, it says so and offers
 *Show all reviews*.
 
 Filter by status (for example *Requested, confirmed or received*, which
-leaves out canceled and declined requests), search by reviewer, paper or
+leaves out canceled and declined requests, or *Queued, requested, confirmed
+or received*, which also shows the names waiting in automatic invitations),
+search by reviewer, paper or
 title, and tick reviews to act on them. The search and filter bar and the
 column titles stay at the top while you scroll. Every paper stays listed whatever the
 status filter (it says when the filter hides its reviews); a search shows only
@@ -256,10 +258,22 @@ Canceled and received reviews are skipped.
 
 In the same window, give an ordered list of reviewers, the number of
 reviewers needed and how many to keep invited at once. Whenever someone
-declines, or (if you choose) does not answer within a set number of days and
-is canceled, the next name is invited, until enough have accepted. Reviews
-you requested by hand count toward the totals and are never canceled by
-Docket. A name that cannot be invited is skipped, with the reason.
+declines, or (if you choose) has not answered after a set number of days,
+the next name is invited, until enough have accepted. Docket never cancels a
+request: an unanswered one stays open on PaperPlaza (if that reviewer accepts
+later, it counts), is marked *no answer after N days* in the table, and you
+cancel it there if you wish. Reviews you requested by hand count toward the
+totals. A name that cannot be invited is skipped, with the reason.
+
+The names still waiting show in the table under the paper's current version,
+as *Queued (1st)*, *Queued (2nd)*… in list order (*Queued — skipped* with the
+reason for a name that could not be invited). Right-click one to invite it
+now, remove it from the list or edit the automatic invitations; tick several
+(of one paper or several) and click *Invite N queued…* to invite them at once,
+with the automatic invitations' options. A name invited this way, or from any
+invitation window, counts as invited by the automatic invitations. The filter
+*Queued, requested, confirmed or received* shows them with the reviews;
+*Queued* shows only them.
 
 Schedules are checked every 30 minutes (Settings → Automation: 15, 30 or
 60, at set hours only, or paused) while Docket is open (even with its
@@ -267,7 +281,7 @@ windows closed), and by `docket run-schedules` (e.g. from cron or launchd).
 New schedules start from Settings → Invitations.
 Each change sends a macOS notification. *Run Automatic Invitations Now…*
 (Invitations menu or the menu-bar icon) checks every active schedule, shows
-who would be invited or canceled, and sends only after you confirm. The
+who would be invited, and sends only after you confirm. The
 Invitations menu also pauses or resumes all schedules.
 
 ### Site notes: thanks, confirmation requests, reminders

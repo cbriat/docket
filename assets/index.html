@@ -66,6 +66,7 @@ tr.review.old td { color: var(--muted); }
 th.c-fold, th.c-sel { width: 30px; padding-right: 0; }
 tr.paper td:nth-child(-n+2), tr.review td:nth-child(-n+2) { padding-right: 0; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--chip); }
+.badge.s-queued { background: transparent; border: 1px dashed var(--line); color: var(--muted); }
 .s-confirmed { color: var(--accent); } .s-received, .s-submitted { color: var(--ok); } .s-canceled, .s-declined { color: var(--muted); }
 table.asg th:first-child { width: auto; }
 a { color: var(--accent); }
@@ -240,6 +241,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
   <button class="link" id="btnClear">Clear selection</button>
   <span class="spacer"></span>
   <span class="muted small hidden" id="barViewer">Viewer mode: actions are disabled</span>
+  <button class="primary hidden" id="btnInviteQ">Invite queued…</button>
   <button class="primary" data-act="contact">Message…</button>
   <button data-act="extend">Extend deadline…</button>
   <button class="danger" data-act="cancel">Cancel requests…</button>
@@ -266,7 +268,7 @@ const prefs = () => (S && S.prefs) || {};
 let folded = new Set();
 function saveFolded() { api("fold", { ids: [...folded] }).catch(() => {}); }
 const FILTERS = {
-  editor: [["all", "All reviews"], ["active", "Requested, confirmed or received"], ["accepted", "Accepted or received"], ["open", "Open (requested or confirmed)"], ["overdue", "Overdue"], ["confirmed", "Confirmed"], ["received", "Received"], ["canceled", "Canceled"], ["declined", "Declined"]],
+  editor: [["all", "All reviews"], ["planned", "Queued, requested, confirmed or received"], ["active", "Requested, confirmed or received"], ["accepted", "Accepted or received"], ["open", "Open (requested or confirmed)"], ["overdue", "Overdue"], ["confirmed", "Confirmed"], ["received", "Received"], ["canceled", "Canceled"], ["declined", "Declined"], ["queued", "Queued (automatic invitations)"]],
   reviewer: [["all", "All"], ["open", "Not yet submitted"], ["overdue", "Overdue"], ["confirmed", "Confirmed"], ["submitted", "Submitted"], ["canceled", "Canceled"], ["declined", "Declined"]],
 };
 function setMode(m) {
@@ -567,11 +569,14 @@ const roundOf = (r) => roundLabel(r, papers.find((p) => p.id === r.paper_id));
 const isOpen = (r) => !/^(cancel|received|declined|submitted)/i.test(r.state);
 function matchesState(r) {
   const f = $("fState").value;
+  // Names waiting in an automatic-invitation list (see queuedFor).
+  if (r.queued) return ["all", "planned", "queued"].includes(f);
+  if (f === "queued") return false;
   if (f === "open" && !isOpen(r)) return false;
-  if (f === "active" && /^(cancel|declin)/i.test(r.state)) return false;
+  if ((f === "active" || f === "planned") && /^(cancel|declin)/i.test(r.state)) return false;
   if (f === "overdue" && !r.overdue) return false;
   if (f === "accepted" && !/^(confirmed|received|submitted)/i.test(r.state)) return false;
-  if (!["all", "active", "open", "overdue", "accepted"].includes(f) && !r.state.toLowerCase().startsWith(f.slice(0, 6))) return false;
+  if (!["all", "planned", "active", "open", "overdue", "accepted"].includes(f) && !r.state.toLowerCase().startsWith(f.slice(0, 6))) return false;
   return true;
 }
 function hasText(fields) {
@@ -614,52 +619,102 @@ function renderAssignments() {
 // "3 received, 1 declined".
 const tallyOf = (rs) => Object.entries(rs.reduce((m, r) => { const k = r.state.toLowerCase().split(" ")[0]; m[k] = (m[k] || 0) + 1; return m; }, {})).map(([k, n]) => `${n} ${k}`).join(", ");
 
+// Names of an automatic-invitation list not yet invited for the paper's current
+// version, in list order: shown under that version as "Queued", selectable
+// (qSelected, apart from the reviews) and invited from the table.
+const qSelected = new Set();
+const qKey = (q) => `${q.sid}|${q.pin}`;
+const ordinal = (n) => n + ((n % 100 >= 11 && n % 100 <= 13) ? "th" : ({ 1: "st", 2: "nd", 3: "rd" })[n % 10] || "th");
+function queuedFor(p) {
+  const s = schedFor(p.id);
+  if (!s) return [];
+  const v = paperVersion(p);
+  const on = new Set(reviews.filter((r) => r.paper_id === p.id && !r.from_submission && r.version === v).map((r) => r.pin));
+  let n = 0;
+  return s.queue.filter((b) => !b.invited_on && !on.has(b.pin)).map((b) => ({
+    queued: true, sid: s.id, sched: s, pin: b.pin, reviewer: b.name, skipped: b.skipped || "", pos: b.skipped ? 0 : ++n,
+    paper_id: p.id, paper_title: p.title, version: v, state: "Queued", review_id: "", status_raw: "queued",
+  }));
+}
+const allQueued = () => papers.flatMap(queuedFor);
+// "no answer after 7 days": an invitation from the list the schedule no longer counts (it is not canceled).
+function unansweredNote(r, p) {
+  if (!isCurrentRound(r, p) || /^(confirmed|received|submitted|cancel|declin)/i.test(r.state)) return "";
+  const s = schedFor(p.id);
+  const b = s && s.no_answer_days && s.queue.find((x) => x.pin === r.pin && x.invited_on);
+  if (!b) return "";
+  const days = Math.floor((Date.now() - new Date(b.invited_on + "T00:00:00")) / 864e5);
+  return days >= s.no_answer_days ? ` · <span class="overdue" title="The automatic invitations invited the next name in its place. The request is still open on PaperPlaza: cancel it there if you wish.">no answer after ${s.no_answer_days} days</span>` : "";
+}
+function queuedRow(x) {
+  const k = qKey(x);
+  const status = x.skipped ? `<span class="badge s-queued" title="${esc(x.skipped)}">Queued — skipped</span> <span class="muted small">${esc(x.skipped)}</span>`
+    : `<span class="badge s-queued">Queued (${ordinal(x.pos)})</span>${x.sched.state === "paused" ? ` <span class="muted small">automatic invitations paused</span>` : ""}`;
+  return `<tr class="review queued ${qSelected.has(k) ? "selected" : ""}" data-queued="${esc(k)}">
+    <td></td><td><input type="checkbox" data-qsel="${esc(k)}" ${qSelected.has(k) ? "checked" : ""}></td>
+    <td>${esc(x.reviewer)} <span class="muted small">(${esc(x.pin)})</span></td>
+    <td class="muted">—</td><td>${status}</td><td></td><td></td><td></td></tr>`;
+}
+
 function render() {
   if (mode === "reviewer") return renderAssignments();
   const shown = reviews.filter(matches);
-  $("counts").textContent = `${papers.length} papers · ${shown.length} of ${reviews.length} reviews shown${asOfNote()}`;
+  const queued = allQueued();
+  const qShown = queued.filter(matches);
+  for (const k of [...qSelected]) if (!queued.some((x) => qKey(x) === k)) qSelected.delete(k);
+  $("counts").textContent = `${papers.length} papers · ${shown.length} of ${reviews.length} reviews shown${qShown.length ? ` · ${qShown.length} queued` : ""}${asOfNote()}`;
   const allShut = papers.length > 0 && papers.every((p) => folded.has(p.id));
   let h = `<table><thead><tr><th class="c-fold"><button class="tog" id="foldAll" title="${allShut ? "Expand" : "Collapse"} every paper">${allShut ? "+" : "−"}</button></th>
     <th class="c-sel"><input type="checkbox" id="selAll" title="Select all shown"></th><th>Reviewer</th><th>Review</th><th>Status</th><th>Due</th><th title="* marks on PaperPlaza: reminder sent">Rem.</th><th>Rec.</th></tr></thead><tbody>`;
   for (const p of papers) {
     const rs = shown.filter((r) => r.paper_id === p.id);
+    const qs = qShown.filter((x) => x.paper_id === p.id);
     const q = $("q").value.trim().toLowerCase();
     const paperHit = q && [p.id, p.number, p.title, p.authors].join(" ").toLowerCase().includes(q);
     // Every paper stays listed under the status filter (its versions say what the filter hides); a search narrows the list.
-    if (q && !rs.length && !paperHit) continue;
-    const allSel = rs.length && rs.every((r) => selected.has(r.review_id));
+    if (q && !rs.length && !qs.length && !paperHit) continue;
+    const allSel = (rs.length || qs.length) && rs.every((r) => selected.has(r.review_id)) && qs.every((x) => qSelected.has(qKey(x)));
     const shut = folded.has(p.id);
     const tally = tallyOf(reviews.filter((r) => r.paper_id === p.id));
     h += `<tr class="paper" data-pid="${esc(p.id)}"><td><button class="tog" data-fold="${esc(p.id)}" title="${shut ? "Show" : "Hide"} the reviews">${shut ? "+" : "−"}</button></td>
-      <td><input type="checkbox" data-paper="${esc(p.id)}" ${allSel ? "checked" : ""} ${rs.length ? "" : "disabled"}></td>
+      <td><input type="checkbox" data-paper="${esc(p.id)}" ${allSel ? "checked" : ""} ${rs.length || qs.length ? "" : "disabled"}></td>
       <td colspan="6">${esc(p.number)} — ${esc(p.title)}${schedChip(p.id)}
-      ${shut ? `<span class="meta small"> · ${rs.length} review${rs.length === 1 ? "" : "s"} shown${tally ? ` (${esc(tally)})` : ""}</span>` : ""}<div class="meta small">${esc(p.kind)} · ${esc(p.status)} · decision due ${esc(p.next_due)} · editor ${esc(p.editor)}
+      ${shut ? `<span class="meta small"> · ${rs.length} review${rs.length === 1 ? "" : "s"} shown${tally ? ` (${esc(tally)})` : ""}${qs.length ? ` · ${qs.length} queued` : ""}</span>` : ""}<div class="meta small">${esc(p.kind)} · ${esc(p.status)} · decision due ${esc(p.next_due)} · editor ${esc(p.editor)}
       · <button class="link small" data-auto="${esc(p.id)}">Find reviewers and invite…</button>
       · ${refreshing.has(p.id) ? `<span class="muted">refreshing…</span>` : `<button class="link small" data-refresh="${esc(p.id)}" title="Read this paper's reviewers again from PaperPlaza">Refresh</button>`}</div></td></tr>`;
     if (shut) continue;
     const all = reviews.filter((r) => r.paper_id === p.id);
-    if (!all.length) h += `<tr><td></td><td></td><td colspan="6" class="muted small">No reviews listed.</td></tr>`;
+    const pq = queued.filter((x) => x.paper_id === p.id);
+    if (!all.length && !pq.length) h += `<tr><td></td><td></td><td colspan="6" class="muted small">No reviews listed.</td></tr>`;
     // Reviews grouped by round: this paper's versions, newest first, then previous submissions.
     // Every round keeps its line, even when the filter hides all its reviews (not when searching).
-    const rounds = new Map();
+    let rounds = new Map();
     for (const r of [...all].sort((a, b) => roundOrder(a) - roundOrder(b))) { const k = roundKey(r); if (!rounds.has(k)) rounds.set(k, []); rounds.get(k).push(r); }
+    // Queued names belong to the current version, even before it has reviews.
+    const curKey = roundKey({ from_submission: "", version: paperVersion(p) });
+    if (pq.length && !rounds.has(curKey)) rounds = new Map([[curKey, []], ...rounds]);
     const many = rounds.size > 1;
-    if (q && all.length && !rs.length) h += `<tr><td></td><td></td><td colspan="6" class="muted small">No reviews match the search${$("fState").value === "all" ? "" : " and the filter"}.</td></tr>`;
+    if (q && (all.length || pq.length) && !rs.length && !qs.length) h += `<tr><td></td><td></td><td colspan="6" class="muted small">No reviews match the search${$("fState").value === "all" ? "" : " and the filter"}.</td></tr>`;
     for (const [rk, inRound] of rounds) {
       const list = rs.filter((x) => roundKey(x) === rk);
-      if (q && !list.length) continue;
+      const cur = rk === curKey;
+      const qList = cur ? qs : [], qAll = cur ? pq : [];
+      if (q && !list.length && !qList.length) continue;
       const key = `round:${p.id}|${rk}`;
-      const hide = many && !q && roundShut(inRound[0], p);
+      const head = inRound[0] || { from_submission: "", version: paperVersion(p) };
+      const hide = many && !q && roundShut(head, p);
       if (many) {
         const sum = tallyOf(inRound);
-        const part = list.length < inRound.length ? ` · ${list.length} shown` : "";
+        const part = list.length + qList.length < inRound.length + qAll.length ? ` · ${list.length + qList.length} shown` : "";
+        const counted = inRound.length ? `${inRound.length} review${inRound.length === 1 ? "" : "s"} (${esc(sum)})` : "no reviews yet";
         h += `<tr class="round"><td>${q ? "" : `<button class="tog" data-round="${esc(key)}" title="${hide ? "Show" : "Hide"} the reviews of this version">${hide ? "+" : "−"}</button>`}</td><td></td>
-          <td colspan="6">${esc(roundLabel(inRound[0], p))}<span class="small" style="font-weight:400"> · ${inRound.length} review${inRound.length === 1 ? "" : "s"} (${esc(sum)})${part}</span></td></tr>`;
+          <td colspan="6">${esc(roundLabel(head, p))}<span class="small" style="font-weight:400"> · ${counted}${qAll.length ? ` · ${qAll.length} queued` : ""}${part}</span></td></tr>`;
       }
       if (hide) continue;
-      if (!list.length) {
+      if (!list.length && !qList.length) {
         const label = (FILTERS.editor.find(([v]) => v === $("fState").value) || [, ""])[1];
-        h += `<tr><td></td><td></td><td colspan="6" class="muted small">${inRound.length} review${inRound.length === 1 ? "" : "s"} ${many ? "in this version" : "for this paper"}, none matching the filter “${esc(label)}”.
+        const what = [inRound.length ? `${inRound.length} review${inRound.length === 1 ? "" : "s"}` : "", qAll.length ? `${qAll.length} queued` : ""].filter(Boolean).join(" and ");
+        h += `<tr><td></td><td></td><td colspan="6" class="muted small">${what} ${many ? "in this version" : "for this paper"}, none matching the filter “${esc(label)}”.
           <button class="link small" data-showall>Show all reviews</button></td></tr>`;
         continue;
       }
@@ -670,11 +725,12 @@ function render() {
           <td></td><td><input type="checkbox" data-review="${esc(r.review_id)}" ${selected.has(r.review_id) ? "checked" : ""}></td>
           <td>${esc(r.reviewer)} <span class="muted small">(${esc(r.pin)})</span></td>
           <td class="muted">${esc(r.review_id)}</td>
-          <td><span class="badge s-${esc(st)}">${esc(r.state)}</span> <span class="muted small nowrap">${fmt(r.state_date)}${r.thanked ? " · thanked" : ""}</span></td>
+          <td><span class="badge s-${esc(st)}">${esc(r.state)}</span> <span class="muted small nowrap">${fmt(r.state_date)}${r.thanked ? " · thanked" : ""}${unansweredNote(r, p)}</span></td>
           <td class="nowrap ${r.overdue ? "overdue" : ""}">${fmt(r.due)}</td>
           <td>${r.reminders ? "*".repeat(r.reminders) : ""}</td>
           <td>${esc(r.recommendation)}</td></tr>`;
       }
+      for (const x of qList) h += queuedRow(x);
     }
   }
   h += `</tbody></table>`;
@@ -682,9 +738,15 @@ function render() {
   $("tableWrap").innerHTML = h;
   const sa = $("selAll");
   if (sa) {
-    sa.checked = shown.length > 0 && shown.every((r) => selected.has(r.review_id));
-    sa.onchange = () => { for (const r of shown) sa.checked ? selected.add(r.review_id) : selected.delete(r.review_id); render(); };
+    sa.checked = shown.length + qShown.length > 0 && shown.every((r) => selected.has(r.review_id)) && qShown.every((x) => qSelected.has(qKey(x)));
+    sa.onchange = () => {
+      for (const r of shown) sa.checked ? selected.add(r.review_id) : selected.delete(r.review_id);
+      for (const x of qShown) sa.checked ? qSelected.add(qKey(x)) : qSelected.delete(qKey(x));
+      render();
+    };
   }
+  for (const cb of document.querySelectorAll("[data-qsel]")) cb.onchange = () => { cb.checked ? qSelected.add(cb.dataset.qsel) : qSelected.delete(cb.dataset.qsel); render(); };
+  for (const tr of document.querySelectorAll("tr[data-queued]")) tr.oncontextmenu = (e) => queuedMenu(e, tr.dataset.queued);
   for (const cb of document.querySelectorAll("[data-review]")) cb.onchange = () => { cb.checked ? selected.add(cb.dataset.review) : selected.delete(cb.dataset.review); render(); };
   for (const b of document.querySelectorAll("[data-auto]")) b.onclick = () => pickerWindow(b.dataset.auto);
   for (const b of document.querySelectorAll("[data-refresh]")) b.onclick = () => refreshPaper(b.dataset.refresh);
@@ -696,6 +758,7 @@ function render() {
   for (const tr of document.querySelectorAll("tr.review[data-id]")) tr.oncontextmenu = (e) => reviewMenu(e, tr.dataset.id);
   for (const cb of document.querySelectorAll("[data-paper]")) cb.onchange = () => {
     for (const r of shown.filter((x) => x.paper_id === cb.dataset.paper)) cb.checked ? selected.add(r.review_id) : selected.delete(r.review_id);
+    for (const x of qShown.filter((y) => y.paper_id === cb.dataset.paper)) cb.checked ? qSelected.add(qKey(x)) : qSelected.delete(qKey(x));
     render();
   };
   updateBar();
@@ -713,14 +776,89 @@ $("q").oninput = render; $("fState").onchange = render;
   if (hdr) new ResizeObserver(size).observe(hdr);
   addEventListener("scroll", size, { passive: true });
 }
-$("btnClear").onclick = () => { selected.clear(); render(); };
+$("btnClear").onclick = () => { selected.clear(); qSelected.clear(); render(); };
+$("btnInviteQ").onclick = () => inviteQueued([...qSelected]);
+
+// Right-click a queued name.
+function queuedMenu(e, k) {
+  if (!qSelected.has(k)) { qSelected.clear(); selected.clear(); qSelected.add(k); render(); }
+  const x = allQueued().find((y) => qKey(y) === k);
+  if (!x) return;
+  const n = qSelected.size;
+  openMenu(e, [
+    { label: n > 1 ? `Invite now (${n} selected)…` : `Invite ${x.reviewer} now…`, disabled: viewerNote(), run: () => inviteQueued([...qSelected]) },
+    { label: "Remove from the queue…", disabled: viewerNote(), run: () => removeQueued(x) },
+    "-",
+    { label: "Edit automatic invitations…", run: () => pickerWindow(x.paper_id) },
+  ]);
+}
+async function removeQueued(x) {
+  if (!(await ask(`Remove ${x.reviewer} from the automatic invitations of ${x.sched.paper_number}?`, "Remove"))) return;
+  try {
+    schedules = (await api("queue_remove", { id: x.sid, pin: x.pin })).schedules;
+    tell("schedules");
+    qSelected.delete(qKey(x));
+    render();
+  } catch (e) { say(e.message); }
+}
+// Invite queued names now, with their automatic invitations' options. The
+// list then records them as invited (they count as its invitations).
+function inviteQueued(keys) {
+  const items = allQueued().filter((x) => keys.includes(qKey(x)));
+  if (!items.length) return;
+  const byPaper = new Map();
+  for (const x of items) { if (!byPaper.has(x.paper_id)) byPaper.set(x.paper_id, []); byPaper.get(x.paper_id).push(x); }
+  const n = items.length, s = (k) => k === 1 ? "" : "s";
+  const list = [...byPaper].map(([pid, xs]) => {
+    const p = papers.find((y) => y.id === pid), o = xs[0].sched.invite || {};
+    return `<div style="margin-bottom:8px"><strong>${esc(p ? p.number : pid)}</strong> — ${esc(p ? p.title : "")}
+      <div class="small">${xs.map((x) => `${esc(x.reviewer)} <span class="muted">(${esc(x.pin)})</span>${x.skipped ? ` <span class="muted">— skipped before: ${esc(x.skipped)}</span>` : ""}`).join("<br>")}</div>
+      <div class="small muted">Manuscript ${o.attach ? "attached" : "not attached"} · ${o.copy ? "copy to you" : "no copy to you"} · PaperPlaza's default deadline</div></div>`;
+  }).join("");
+  const days = [...new Set(items.map((x) => x.sched.no_answer_days).filter(Boolean))];
+  openDialog(`Invite ${n} queued reviewer${s(n)}`, `${list}
+    <div class="note small">PaperPlaza's “Request a review” letter, as for the automatic invitations. ${n === 1 ? "This name then counts" : "These names then count"} as invited by the automatic invitations${days.length ? `: without an answer after ${days.join(" or ")} days, the next name is invited (the request is not canceled)` : ""}.</div>
+    <div id="iqOut"></div>`,
+    `<button id="iqNo">Not now</button><button class="primary" id="iqGo">Send ${n} invitation${s(n)}</button>`);
+  $("iqNo").onclick = () => dlg.close();
+  $("iqGo").onclick = async () => {
+    $("iqGo").disabled = $("iqNo").disabled = true;
+    const out = [];
+    for (const [pid, xs] of byPaper) {
+      const o = xs[0].sched.invite || {};
+      try {
+        const j = await api("invite", { paper_id: pid, pins: xs.map((x) => x.pin), options: { attach: !!o.attach, copy: !!o.copy, deadline: null } },
+          `Sending ${xs.length} invitation${s(xs.length)} on PaperPlaza (it reads your whole Reviewers list, this can take a minute)…`);
+        reviews = j.reviews;
+        for (const r of j.results) out.push(`<div class="${r.ok ? "" : "err"}" style="margin:0">${r.ok ? "✓" : "✗"} ${esc(r.message)}</div>`);
+        if (j.warning) out.push(`<div class="err" style="margin:0">${esc(j.warning)}</div>`);
+      } catch (e) { out.push(`<div class="err" style="margin:0">✗ ${esc(e.message)}</div>`); }
+    }
+    for (const k of keys) qSelected.delete(k);
+    tell("reviews", reviews);
+    await loadSchedules();
+    tell("schedules");
+    render();
+    $("iqOut").innerHTML = `<div class="note small">${out.join("")}</div>`;
+    $("dlgFoot").innerHTML = `<button class="primary" id="iqClose">Close</button>`;
+    $("iqClose").onclick = () => dlg.close();
+  };
+}
 $("btnCal").onclick = () => calendarWindow();
 
 function updateBar() {
-  $("bar").classList.toggle("show", mode === "editor" && selected.size > 0);
+  $("bar").classList.toggle("show", mode === "editor" && selected.size + qSelected.size > 0);
   $("barViewer").classList.toggle("hidden", !S.viewer);
-  for (const b of document.querySelectorAll("#bar [data-act]")) { b.disabled = !!S.viewer; b.title = S.viewer ? "Viewer mode: log in without viewer mode to make changes" : ""; }
-  $("selCount").textContent = `${selected.size} review${selected.size === 1 ? "" : "s"} selected`;
+  for (const b of document.querySelectorAll("#bar [data-act]")) {
+    b.disabled = !!S.viewer || !selected.size;
+    b.title = S.viewer ? "Viewer mode: log in without viewer mode to make changes" : selected.size ? "" : "Select reviews (queued names are invited with Invite queued)";
+  }
+  const iq = $("btnInviteQ");
+  iq.classList.toggle("hidden", !qSelected.size);
+  iq.textContent = `Invite ${qSelected.size} queued…`;
+  iq.disabled = !!S.viewer;
+  const parts = [selected.size ? `${selected.size} review${selected.size === 1 ? "" : "s"}` : "", qSelected.size ? `${qSelected.size} queued` : ""].filter(Boolean);
+  $("selCount").textContent = `${parts.join(" and ")} selected`;
   syncMenus();
 }
 
@@ -1418,7 +1556,7 @@ $("btnPending").onclick = () => pendingForm();
 $("btnSettings").onclick = () => menuCommand("settings", "");
 
 function schedCard(s, buttons = true) {
-  const days = s.no_answer_days ? `, replace unanswered after ${s.no_answer_days} days` : "";
+  const days = s.no_answer_days ? `, next name when unanswered after ${s.no_answer_days} days` : "";
   const order = s.queue.map((b, i) => `${i + 1}. ${esc(b.name)}${b.invited_on ? ` <span class="muted">(invited ${fmt(b.invited_on)})</span>` : ""}`).join(" · ");
   const canEdit = mode === "editor" && S.journal && S.journal.code === s.journal && papers.some((p) => p.id === s.paper_id);
   const log = s.log.slice(-40).reverse().map((l) => `${esc(l.at)}  ${esc(l.text)}`).join("\n");
@@ -1489,7 +1627,7 @@ async function autoForm(pid) {
     <div class="row">
       <label class="inline">Reviewers needed <input type="text" class="num" id="aNeeded" value="${ex ? ex.needed : D.needed}"></label>
       <label class="inline">Invited at once <input type="text" class="num" id="aAtOnce" value="${ex ? ex.at_once : D.at_once}"></label>
-      <label class="inline"><input type="checkbox" id="aNoAns" ${(ex ? ex.no_answer_days : D.no_answer_days) ? "checked" : ""}> Replace unanswered invitations after
+      <label class="inline"><input type="checkbox" id="aNoAns" ${(ex ? ex.no_answer_days : D.no_answer_days) ? "checked" : ""}> Invite the next name when an invitation is unanswered after
         <input type="text" class="num" id="aDays" value="${(ex ? ex.no_answer_days : D.no_answer_days) || 7}"> days</label>
     </div>
     <div class="row">
@@ -1828,7 +1966,7 @@ async function settingsForm(tab, msg) {
       <div class="muted small">Starting values of new automatic invitations (each paper's own settings are kept).</div>
       <div class="row"><label class="inline">Reviewers needed <input type="text" class="num" id="iNeeded" value="${c.invite_defaults.needed}"></label>
         <label class="inline">Invited at once <input type="text" class="num" id="iAtOnce" value="${c.invite_defaults.at_once}"></label></div>
-      <div class="row"><label class="inline"><input type="checkbox" id="iNoAns" ${ck(c.invite_defaults.no_answer_days > 0)}> Replace unanswered invitations after
+      <div class="row"><label class="inline"><input type="checkbox" id="iNoAns" ${ck(c.invite_defaults.no_answer_days > 0)}> Invite the next name when an invitation is unanswered after
         <input type="text" class="num" id="iDays" value="${c.invite_defaults.no_answer_days || 7}"> days</label></div>
       <div class="row"><label class="inline"><input type="checkbox" id="iAttach" ${ck(c.invite_defaults.attach)}> Attach the manuscript</label>
         <label class="inline"><input type="checkbox" id="iCopy" ${ck(c.invite_defaults.copy)}> Send me a copy</label></div>`,

@@ -117,7 +117,7 @@ impl Default for Notify {
 pub struct InviteDefaults {
     pub needed: u32,
     pub at_once: u32,
-    /// Replace unanswered invitations after this many days (0: never).
+    /// Invite the next name when an invitation is unanswered after this many days (0: never; the request is not canceled).
     pub no_answer_days: u32,
     pub attach: bool,
     pub copy: bool,
