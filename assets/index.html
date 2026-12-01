@@ -38,6 +38,10 @@ button.danger { background: var(--danger); border-color: var(--danger); color: #
 button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 button:disabled { opacity: .5; cursor: default; }
 .muted { color: var(--muted); }
+body:has(#movedAway) { overflow: hidden; }
+#movedAway { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: grid; place-items: center; padding: 16px; }
+#movedAway .card { max-width: 420px; text-align: center; }
+#movedAway h2 { margin: 0 0 6px; font-size: 18px; }
 .small { font-size: 12.5px; }
 .err { color: var(--danger); margin-top: 10px; white-space: pre-wrap; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -410,7 +414,37 @@ async function switchJournal(code) {
 }
 $("hdrRole").onchange = () => { if ($("hdrRole").value) openRole($("hdrRole").value).catch((e) => { say(e.message); renderHeader(); }); };
 
+// Several tabs: a new Docket tab (the icon near the clock on Windows opens one
+// each time) shows the list the open tab already read, without asking
+// PaperPlaza again, and the older tab steps aside.
+const TAB_ID = Math.random().toString(36).slice(2);
+const tabs = !VIEW && !NATIVE && "BroadcastChannel" in window ? new BroadcastChannel("docket-main") : null;
+const otherTab = new Promise((resolve) => {
+  if (!tabs) return resolve(false);
+  const t = setTimeout(() => resolve(false), 500);
+  tabs.onmessage = (e) => {
+    const m = e.data || {};
+    if (m.type === "here" && m.to === TAB_ID) { clearTimeout(t); resolve(true); }
+    else if (m.type === "hello" && m.from !== TAB_ID) { tabs.postMessage({ type: "here", to: m.from }); stepAside(); }
+  };
+  tabs.postMessage({ type: "hello", from: TAB_ID });
+});
+function stepAside() {
+  if ($("movedAway")) return;
+  // Not "Docket …": on Windows the icon brings forward the window titled Docket.
+  document.title = "Moved — Docket";
+  document.body.insertAdjacentHTML("beforeend", `<div id="movedAway"><div class="card">
+    <h2>Docket is open in another tab</h2>
+    <p class="muted">You can close this tab.</p>
+    <button class="primary" id="btnUseHere">Use this tab instead</button></div></div>`);
+  $("btnUseHere").onclick = () => location.reload();
+}
+
 async function boot() {
+  // Tell Docket a page is open (Windows: the icon then brings this window forward).
+  const ping = () => api("ping").catch(() => {});
+  ping();
+  setInterval(ping, 60000);
   S = await api("state");
   renderHeader();
   setInterval(() => { if (S.logged_in) loadAutoStatus(); }, 60000);
@@ -469,7 +503,7 @@ async function afterLogin() {
     if (pick) { try { S = await api("role", { command: pick.command }, "Opening the " + pick.label + " workspace…"); } catch (e) { /* picker */ } }
   }
   renderHeader();
-  if (S.role) return load();
+  if (S.role) return load(await otherTab);
   showPicker();
 }
 
@@ -497,10 +531,17 @@ $("btnPick").onclick = async () => {
   } catch (e) { $("pickErr").textContent = e.message; }
 };
 
-async function load() {
+// When the list shown was read (set when it comes from another tab's reading).
+let asOf = "";
+const asOfNote = () => asOf ? ` · as read at ${asOf} (Reload from PaperPlaza to update)` : "";
+
+async function load(fromCache) {
   try {
     const reviewer = S.role && S.role.kind === "reviewer";
-    const j = await api("load", { include_all: $("includeAll").checked }, reviewer ? "Reading your review requests from PaperPlaza…" : "Reading your papers and reviews from PaperPlaza…");
+    const include_all = $("includeAll").checked;
+    let j = fromCache === true ? await api("load", { include_all, cached: true }) : null;
+    if (!j || !j.cached) j = await api("load", { include_all }, reviewer ? "Reading your review requests from PaperPlaza…" : "Reading your papers and reviews from PaperPlaza…");
+    asOf = j.cached ? j.as_of : "";
     setMode(j.mode);
     papers = j.papers || []; reviews = j.reviews || []; assignments = j.assignments || [];
     folded = new Set(j.folded || []);
@@ -544,7 +585,7 @@ const fmt = (d) => d ? new Date(d + "T12:00:00").toLocaleDateString(undefined, {
 function renderAssignments() {
   const shown = assignments.filter(matchesA);
   const where = S.journal ? S.journal.name : "this journal";
-  $("counts").textContent = `${shown.length} of ${assignments.length} review requests shown`;
+  $("counts").textContent = `${shown.length} of ${assignments.length} review requests shown${asOfNote()}`;
   if (!assignments.length) {
     $("tableWrap").innerHTML = `<div class="card muted">${$("includeAll").checked ? `No reviews in ${esc(where)}.` : `No current review requests in ${esc(where)}. Tick “Past reviews too” to see the reviews you have done.`}</div>`;
     return updateBar();
@@ -576,7 +617,7 @@ const tallyOf = (rs) => Object.entries(rs.reduce((m, r) => { const k = r.state.t
 function render() {
   if (mode === "reviewer") return renderAssignments();
   const shown = reviews.filter(matches);
-  $("counts").textContent = `${papers.length} papers · ${shown.length} of ${reviews.length} reviews shown`;
+  $("counts").textContent = `${papers.length} papers · ${shown.length} of ${reviews.length} reviews shown${asOfNote()}`;
   const allShut = papers.length > 0 && papers.every((p) => folded.has(p.id));
   let h = `<table><thead><tr><th class="c-fold"><button class="tog" id="foldAll" title="${allShut ? "Expand" : "Collapse"} every paper">${allShut ? "+" : "−"}</button></th>
     <th class="c-sel"><input type="checkbox" id="selAll" title="Select all shown"></th><th>Reviewer</th><th>Review</th><th>Status</th><th>Due</th><th title="* marks on PaperPlaza: reminder sent">Rem.</th><th>Rec.</th></tr></thead><tbody>`;

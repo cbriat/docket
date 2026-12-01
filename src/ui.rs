@@ -120,6 +120,19 @@ struct App {
     /// When the open workspace was entered and not yet loaded by the page:
     /// the background checks wait for that first load (at most two minutes).
     entered: Option<Instant>,
+    /// The last list read from PaperPlaza, which a second tab shows without
+    /// reading it again: (include_all, reviewer, when, warnings).
+    loaded: Option<(bool, bool, chrono::DateTime<chrono::Local>, Vec<String>)>,
+}
+
+/// When an open Docket page last said it was there (it does so every minute).
+static PAGE_SEEN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Whether a Docket page was open within `d` (Windows: the icon brings that
+/// browser window forward instead of opening another tab).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn page_seen_within(d: Duration) -> bool {
+    PAGE_SEEN.lock().map(|g| g.is_some_and(|t| t.elapsed() < d)).unwrap_or(false)
 }
 
 /// A downloaded file kept in creds::files_dir().
@@ -171,6 +184,7 @@ impl App {
             unthanked: None,
             last_count: None,
             entered: None,
+            loaded: None,
         }
     }
 
@@ -345,10 +359,24 @@ impl App {
         );
     }
 
+    /// The list as the page shows it (answer to "load").
+    fn listing(&self, reviewer: bool, warnings: &[String]) -> Value {
+        if reviewer {
+            return json!({"mode": "reviewer", "assignments": self.assignments, "warnings": warnings});
+        }
+        let folded = creds::load_config().folded.get(&self.fold_key()).cloned().unwrap_or_default();
+        json!({"mode": "editor", "papers": self.papers, "reviews": self.reviews, "warnings": warnings, "folded": folded, "unthanked": self.unthanked})
+    }
+
     fn api(&mut self, name: &str, input: Value) -> Result<Value> {
         let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         match name {
             "state" => Ok(self.state()),
+            "ping" => {
+                *PAGE_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                Ok(json!({}))
+            }
+            "page_seen" => Ok(json!({"seen": page_seen_within(Duration::from_secs(180))})),
             "login" => {
                 let (id, mut pw) = (s("login_id"), s("password"));
                 let site = Some(s("site")).filter(|x| !x.is_empty()).unwrap_or_else(|| SITES[0].0.to_string());
@@ -377,6 +405,7 @@ impl App {
                 }
                 self.session = Some(session);
                 self.papers.clear();
+                self.loaded = None;
                 self.reviews.clear();
                 self.last_check = None;
                 self.unthanked = None;
@@ -396,6 +425,7 @@ impl App {
                 cfg.journal = Some(code);
                 creds::save_config(&cfg)?;
                 self.papers.clear();
+                self.loaded = None;
                 self.reviews.clear();
                 self.unthanked = None;
                 Ok(self.state())
@@ -409,6 +439,7 @@ impl App {
                 cfg.role_label = label;
                 creds::save_config(&cfg)?;
                 self.papers.clear();
+                self.loaded = None;
                 self.reviews.clear();
                 self.plans.clear();
                 self.unthanked = None;
@@ -416,34 +447,48 @@ impl App {
                 Ok(self.state())
             }
             "load" => {
-                self.dates.clear();
                 let include_all = input.get("include_all").and_then(Value::as_bool).unwrap_or(false);
+                let reviewer = self.session.as_ref().context("not logged in")?.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer);
+                // A second tab: the list already read, without asking PaperPlaza again.
+                if input.get("cached").and_then(Value::as_bool).unwrap_or(false) {
+                    return Ok(match &self.loaded {
+                        Some((all, rev, at, warnings)) if *all == include_all && *rev == reviewer => {
+                            let as_of = if at.date_naive() == chrono::Local::now().date_naive() { at.format("%H:%M") } else { at.format("%-d %b %H:%M") };
+                            let mut v = self.listing(reviewer, warnings);
+                            v["cached"] = json!(true);
+                            v["as_of"] = json!(as_of.to_string());
+                            v
+                        }
+                        _ => json!({"cached": false}),
+                    });
+                }
+                self.dates.clear();
                 let session = self.session.as_mut().context("not logged in")?;
-                if session.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer) {
+                let mut warnings = Vec::new();
+                if reviewer {
                     let assignments = session.with_relogin(|s| s.load_assignments(include_all))?;
                     self.unthanked = None;
-                    self.entered = None;
                     self.papers.clear();
                     self.reviews.clear();
                     self.assignments = assignments;
-                    return Ok(json!({"mode": "reviewer", "assignments": self.assignments, "warnings": []}));
-                }
-                let papers = session.with_relogin(|s| s.load_papers(include_all))?;
-                let mut reviews = Vec::new();
-                let mut warnings = Vec::new();
-                for p in &papers {
-                    match session.with_relogin(|s| s.load_reviews(p)) {
-                        Ok(rs) => reviews.extend(rs),
-                        Err(e) => warnings.push(format!("{}: could not read the reviews ({e:#})", p.number)),
+                } else {
+                    let papers = session.with_relogin(|s| s.load_papers(include_all))?;
+                    let mut reviews = Vec::new();
+                    for p in &papers {
+                        match session.with_relogin(|s| s.load_reviews(p)) {
+                            Ok(rs) => reviews.extend(rs),
+                            Err(e) => warnings.push(format!("{}: could not read the reviews ({e:#})", p.number)),
+                        }
                     }
+                    self.papers = papers;
+                    self.reviews = reviews;
+                    self.assignments.clear();
+                    self.count_unthanked();
                 }
-                self.papers = papers;
-                self.reviews = reviews;
-                self.assignments.clear();
                 self.entered = None;
-                self.count_unthanked();
-                let folded = creds::load_config().folded.get(&self.fold_key()).cloned().unwrap_or_default();
-                Ok(json!({"mode": "editor", "papers": self.papers, "reviews": self.reviews, "warnings": warnings, "folded": folded, "unthanked": self.unthanked}))
+                let v = self.listing(reviewer, &warnings);
+                self.loaded = Some((include_all, reviewer, chrono::Local::now(), warnings));
+                Ok(v)
             }
             "plan" => {
                 if self.session.as_ref().is_some_and(Session::viewer) {
@@ -934,6 +979,7 @@ impl App {
                     x.logout();
                 }
                 self.papers.clear();
+                self.loaded = None;
                 self.reviews.clear();
                 self.plans.clear();
                 self.cands.clear();
@@ -974,6 +1020,7 @@ impl App {
                     s.logout();
                 }
                 self.papers.clear();
+                self.loaded = None;
                 self.reviews.clear();
                 self.plans.clear();
                 Ok(self.state())

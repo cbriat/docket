@@ -40,10 +40,87 @@ fn open(url: &str) {
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{url}\"")).spawn();
 }
 
+/// Whether a window title is the Docket page's: "Docket - Google Chrome",
+/// "Docket — Mozilla Firefox", "Docket and 2 more pages - Microsoft Edge"…
+/// (a tab that stepped aside is titled "Moved — Docket").
+fn docket_title(title: &str) -> bool {
+    title.strip_prefix("Docket").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// Whether a program is a web browser, from its file name.
+fn browser_exe(path: &str) -> bool {
+    const BROWSERS: [&str; 13] = [
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chromium.exe",
+        "arc.exe", "librewolf.exe", "waterfox.exe", "floorp.exe", "zen.exe", "thorium.exe",
+    ];
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    BROWSERS.contains(&name.as_str())
+}
+
+/// Bring forward the browser window showing Docket (its tab must be the one
+/// shown in that window). False when there is none, or Windows refuses.
+fn focus_browser_tab() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows_sys::core::BOOL;
+
+    unsafe fn exe_of(hwnd: HWND) -> String {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        unsafe { CloseHandle(h) };
+        if ok == 0 { String::new() } else { String::from_utf16_lossy(&buf[..len as usize]) }
+    }
+    unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if !docket_title(&String::from_utf16_lossy(&buf[..n.max(0) as usize])) || !browser_exe(&unsafe { exe_of(hwnd) }) {
+            return 1;
+        }
+        unsafe { *(found as *mut HWND) = hwnd };
+        0
+    }
+
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumWindows(Some(each), &mut found as *mut HWND as LPARAM);
+        if found.is_null() {
+            return false;
+        }
+        if IsIconic(found) != 0 {
+            ShowWindow(found, SW_RESTORE);
+        }
+        SetForegroundWindow(found) != 0
+    }
+}
+
+/// Show Docket: bring its open tab forward if a page is open, else open one.
+fn show(url: &str, page_open: bool) {
+    if !(page_open && focus_browser_tab()) {
+        open(url);
+    }
+}
+
 /// A request to the page's own API, as the page makes it.
 fn api(url: &str, name: &str, body: Value) -> Result<Value> {
+    api_within(url, name, body, Duration::from_secs(600))
+}
+
+fn api_within(url: &str, name: &str, body: Value, timeout: Duration) -> Result<Value> {
     let (base, token) = url.split_once("/?t=").context("bad local address")?;
-    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(600)).build()?;
+    let client = reqwest::blocking::Client::builder().timeout(timeout).build()?;
     let text = client
         .post(format!("{base}/api/{name}"))
         .header("X-Docket-Token", token)
@@ -90,10 +167,18 @@ fn status_line() -> String {
     if cfg.automation.paused { format!("Automation paused · {inv}") } else { format!("Docket · {inv}") }
 }
 
+/// A page that said it was there this recently is still open (pages say so
+/// every minute; a browser slows that down in background tabs).
+const PAGE_OPEN: Duration = Duration::from_secs(180);
+
 pub fn run(trace: Option<PathBuf>, background: bool) -> Result<()> {
     if let Some(url) = running_url() {
         if !background {
-            open(&url);
+            // Started again: this program was just started by the user, so
+            // Windows lets it bring the browser forward. A busy copy (reading
+            // PaperPlaza) answers late; its page is surely open then.
+            let page_open = api_within(&url, "page_seen", json!({}), Duration::from_secs(5)).map(|v| v["seen"] == json!(true)).unwrap_or(true);
+            show(&url, page_open);
         }
         return Ok(());
     }
@@ -160,7 +245,7 @@ pub fn run(trace: Option<PathBuf>, background: bool) -> Result<()> {
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. })) => {
                 if last_open.is_none_or(|t| t.elapsed() > Duration::from_millis(1500)) {
                     last_open = Some(Instant::now());
-                    open(&url);
+                    show(&url, ui::page_seen_within(PAGE_OPEN));
                 }
             }
             Event::UserEvent(UserEvent::Tray(_)) => {}
@@ -169,7 +254,7 @@ pub fn run(trace: Option<PathBuf>, background: bool) -> Result<()> {
                 pause.set_checked(creds::load_config().automation.paused);
             }
             Event::UserEvent(UserEvent::Menu(e)) => match e.id().as_ref() {
-                "open" => open(&url),
+                "open" => show(&url, ui::page_seen_within(PAGE_OPEN)),
                 "pause" => {
                     let mut cfg = creds::load_config();
                     cfg.automation.paused = !cfg.automation.paused;

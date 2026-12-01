@@ -81,6 +81,10 @@ Docket opens in your browser. The README.txt inside explains the rest.
   icon near the clock (click it to open Docket in the browser; right-click
   for the automation status, *Pause All Automation* and *Quit Docket*).
   Starting `docket.exe` again opens the browser on the copy already running.
+  When Docket is already open in a browser tab, the icon brings that browser
+  window forward instead (if Docket is the tab shown in it); otherwise the new
+  tab shows the list the open tab already read, without reading PaperPlaza
+  again, and the older tab steps aside.
   *Open Docket at login* (Settings → General) adds it to Windows' startup
   list; with automatic login on, it logs in by itself, so automatic
   invitations and site notes run in the background as on the Mac.

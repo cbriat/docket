@@ -28,7 +28,7 @@ keyring = { version = "3", default-features = false, features = ["windows-native
 # The icon near the clock (same libraries as the Mac menu-bar icon).
 tao = "0.37.2"
 tray-icon = { version = "0.26.1", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 # The icon of docket.exe (File Explorer, taskbar).
 [target.'cfg(windows)'.build-dependencies]

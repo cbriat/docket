@@ -18,7 +18,10 @@ Start
 
 Docket keeps running in the background when you close the browser tab:
 - click the icon to open Docket again in your browser
-  (double-clicking docket.exe again does the same);
+  (double-clicking docket.exe again does the same). If Docket is already
+  the tab shown in a browser window, that window comes forward instead.
+  Otherwise a new tab opens with the list already read (no waiting), and
+  the older tab says "Docket is open in another tab": you can close it;
 - right-click the icon for its menu: the automation status, Open Docket,
   Pause All Automation, Quit Docket.
 
