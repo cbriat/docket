@@ -222,7 +222,7 @@ impl Store {
             "{}: {needed} needed, {at_once} invited at once, {} names in the list{}",
             if fresh { "Created" } else { "Changed" },
             s.queue.len(),
-            no_answer_days.map(|d| format!(", replace after {d} days without answer")).unwrap_or_default()
+            no_answer_days.map(|d| format!(", next name when unanswered after {d} days")).unwrap_or_default()
         ));
         let id = s.id;
         self.schedules.retain(|x| x.id != id);

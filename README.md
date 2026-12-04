@@ -247,7 +247,14 @@ Canceled and received reviews are skipped.
   e-mail, affiliation or PIN. People found who are not on your Reviewers list
   are ranked with the others and can be added to it in one click (Docket runs
   PaperPlaza's own *Add to list*).
-- **Invite now**: sends the invitations right away, as *Request a Review* →
+- **Invitation order**: drag a name by its handle (⋮⋮) to move it up or down
+  (or focus the handle and press ↑ or ↓); ✕ removes it. *Save changes* keeps
+  the new order. Closing the window with unsaved changes (Close, Escape or the
+  window's close button) asks whether to save them; in a browser, closing or
+  reloading the tab warns first.
+- **Invite now**: sends the invitations right away to the names you tick in
+  the order (*Tick all* ticks every name not yet invited), or, with none
+  ticked, to every name not yet invited, as *Request a Review* →
   *Next* → *Send* does, with PaperPlaza's cover letter. You can set the
   deadline (default: the site's), attach the manuscript and get a copy.
   People not yet on your Reviewers list are added to it first. Each

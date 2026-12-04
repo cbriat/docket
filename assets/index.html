@@ -82,6 +82,11 @@ button.chip { cursor: pointer; background: var(--panel); color: var(--text); }
 .list .li:last-child { border-bottom: 0; }
 .list .li .grow { flex: 1; min-width: 0; }
 .list .li button { padding: 2px 8px; font-size: 12.5px; }
+.grip { cursor: grab; color: var(--muted); user-select: none; -webkit-user-select: none; touch-action: none; letter-spacing: -3px; padding: 0 4px 0 0; line-height: 1.5; border-radius: 4px; }
+.grip:active { cursor: grabbing; }
+.grip:focus-visible { outline: 2px solid var(--accent); }
+.list .li.dragging { opacity: .45; }
+.dropline { position: absolute; left: 6px; right: 6px; height: 2px; margin-top: -1px; background: var(--accent); pointer-events: none; z-index: 2; }
 .num { width: 70px !important; }
 .log { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; color: var(--muted); max-height: 160px; overflow: auto; }
 .overdue { color: var(--danger); font-weight: 600; }
@@ -247,7 +252,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
   <button class="danger" data-act="cancel">Cancel requests…</button>
 </div>
 
-<dialog id="ask"><div class="dlg-body" id="askMsg" style="padding-top:18px; white-space:pre-wrap"></div><div class="dlg-foot"><button id="askNo">Cancel</button><button class="primary" id="askYes">OK</button></div></dialog>
+<dialog id="ask"><div class="dlg-body" id="askMsg" style="padding-top:18px; white-space:pre-wrap"></div><div class="dlg-foot"><button id="askNo">Cancel</button><button id="askAlt" class="hidden"></button><button class="primary" id="askYes">OK</button></div></dialog>
 <dialog id="dlg"><div class="dlg-head" id="dlgHead"></div><div class="dlg-body" id="dlgBody"></div><div class="dlg-foot" id="dlgFoot"></div></dialog>
 <div id="menu" class="hidden"></div>
 <dialog id="busy"><div class="spin"></div><div><div id="busyMsg">Working…</div>
@@ -303,7 +308,7 @@ function setBusy(on, msg) {
 }
 $("busy").addEventListener("cancel", (e) => e.preventDefault());
 $("busy").addEventListener("keydown", (e) => { if (e.key === "Escape") e.preventDefault(); });
-window.addEventListener("beforeunload", (e) => { if (busyCount) e.preventDefault(); });
+window.addEventListener("beforeunload", (e) => { if (busyCount || (window.unsavedChanges && window.unsavedChanges())) e.preventDefault(); });
 
 async function api(name, data = {}, busyMsg) {
   if (busyMsg) setBusy(true, busyMsg);
@@ -348,6 +353,8 @@ window.docketEvent = (event, data) => {
   if (event === "paper-closed" && !VIEW && mode === "editor") refreshPaper(data, true);
   if (event === "busy-close") { $("busyNoClose").textContent = "Wait until this is finished before closing the window."; $("busyNoClose").classList.remove("hidden"); }
   if (event === "menu") menuCommand(data.action, data.arg);
+  // The window's close button, with unsaved changes (see the "guard" message).
+  if (event === "close-request" && window.onCloseRequest) window.onCloseRequest();
   if (event === "settings") api("state").then((x) => {
     const out = S.logged_in && !x.logged_in;
     S = x;
@@ -358,6 +365,7 @@ window.docketEvent = (event, data) => {
 // alert() and confirm() do nothing in the app's windows, so both use this.
 function ask(message, yes = "OK", no = "Cancel") {
   const d = $("ask");
+  $("askAlt").classList.add("hidden");
   $("askMsg").textContent = message;
   $("askYes").textContent = yes;
   $("askNo").classList.toggle("hidden", !no);
@@ -371,6 +379,24 @@ function ask(message, yes = "OK", no = "Cancel") {
   });
 }
 const say = (message) => ask(message, "OK", "");
+// Three answers: "yes", "alt" or "no" (Escape is "no").
+function choose(message, yes, alt, no = "Cancel") {
+  const d = $("ask");
+  $("askMsg").textContent = message;
+  $("askYes").textContent = yes;
+  $("askAlt").textContent = alt;
+  $("askNo").textContent = no;
+  $("askAlt").classList.remove("hidden");
+  $("askNo").classList.remove("hidden");
+  d.showModal();
+  return new Promise((res) => {
+    const done = (v) => { d.onclose = null; d.close(); $("askAlt").classList.add("hidden"); res(v); };
+    $("askYes").onclick = () => done("yes");
+    $("askAlt").onclick = () => done("alt");
+    $("askNo").onclick = () => done("no");
+    d.onclose = () => { $("askAlt").classList.add("hidden"); res("no"); };
+  });
+}
 
 function show(view) { for (const v of ["vLogin", "vPick", "vMain"]) $(v).classList.toggle("hidden", v !== view); renderHeader(); }
 
@@ -1620,10 +1646,11 @@ async function autoForm(pid) {
   const dbDefault = (info.keywords || []).join(" OR ");
   openDialog(`Reviewers and automatic invitations — ${p.number}`, `
     <div class="note small">The tool keeps <em>invited at once</em> reviewers invited or accepted for this version, taking names from the order on the left.
-      When someone declines (or, if ticked, does not answer in time and is canceled), the next name is invited. It stops when <em>needed</em> reviewers have accepted.
-      Reviews you requested by hand count, and are never canceled by the tool.
+      When someone declines (or, if ticked, does not answer in time), the next name is invited. It stops when <em>needed</em> reviewers have accepted.
+      Reviews you requested by hand count. Docket never cancels a request: an unanswered one stays open on PaperPlaza.
       ${S.viewer ? "<br><strong>Viewer mode:</strong> the schedule is saved and checked, but nothing is sent and your Reviewers list is not changed." : ""}
-      <br><em>Invite now</em> sends the invitations right away to everyone in the order who has not been invited yet.</div>
+      <br><em>Invite now</em> sends the invitations right away to the names ticked in the order, or, with none ticked, to everyone not invited yet.
+      Drag a name by its handle (⋮⋮) to change the order.</div>
     <div class="row">
       <label class="inline">Reviewers needed <input type="text" class="num" id="aNeeded" value="${ex ? ex.needed : D.needed}"></label>
       <label class="inline">Invited at once <input type="text" class="num" id="aAtOnce" value="${ex ? ex.at_once : D.at_once}"></label>
@@ -1637,7 +1664,8 @@ async function autoForm(pid) {
     </div>
     <div id="aConfirm"></div>
     <div class="cols" style="margin-top:12px">
-      <div><label>Invitation order <span class="muted small">(the first ones are invited first)</span></label><div class="list" id="aQueue"></div>
+      <div><label>Invitation order <span class="muted small">(the first ones are invited first)</span>
+        <button class="link small hidden" id="aPickAll"></button></label><div class="list" id="aQueue" style="position:relative"></div>
         <div class="row" style="margin-top:8px"><button id="aAddList" class="hidden"></button><span class="small" id="aAddMsg"></span></div></div>
       <div><label>Recommended reviewers <span class="muted small" id="aCount"></span></label>
         <div class="small muted" style="margin-bottom:6px">Paper keywords: ${esc((info.keywords || []).join("; ") || "none found")}.
@@ -1661,25 +1689,86 @@ async function autoForm(pid) {
     <div class="err" id="dErr"></div>`,
     `<button id="dClose">Close</button><button id="dInvite">Invite now…</button><button class="primary" id="dSave">${ex ? "Save changes" : "Save and start"}</button>`);
   const inQueue = (pin) => queue.some((b) => b.pin === pin);
+  // Names that Invite now can still invite, and those ticked for it.
+  const invitable = (b) => !b.invited_on && !onPaper.has(b.pin);
+  const picked = new Set();
+  // Tells the app window whether closing it must ask first (set below).
+  let guard = () => {};
   function drawQueue() {
-    $("aQueue").innerHTML = queue.length ? queue.map((b, i) => `<div class="li"><span class="muted">${i + 1}.</span>
+    for (const pin of [...picked]) if (!queue.some((b) => b.pin === pin && invitable(b))) picked.delete(pin);
+    $("aQueue").innerHTML = queue.length ? queue.map((b, i) => `<div class="li" data-row="${i}">
+      <span class="grip" data-grip="${i}" tabindex="0" title="Drag to change the order (or press ↑ ↓)">⋮⋮</span>
+      ${invitable(b) ? `<input type="checkbox" data-pick="${esc(b.pin)}" ${picked.has(b.pin) ? "checked" : ""} title="Invite now: only the ticked names">` : `<span style="width:13px"></span>`}
+      <span class="muted qn">${i + 1}.</span>
       <div class="grow">${esc(b.name)} <span class="muted small">(${esc(b.pin)})${b.invited_on ? ` · invited ${fmt(b.invited_on)}` : ""}${onPaper.has(b.pin) ? ` · ${esc(onPaper.get(b.pin))}` : ""}</span>
         ${b.in_list ? "" : `<div class="small" style="color:var(--warn)">not on your Reviewers list yet (added when invited)</div>`}
         ${b.skipped ? `<div class="small err" style="margin:0">Skipped: ${esc(b.skipped)}</div>` : ""}</div>
-      <button data-q="up" data-i="${i}" ${i ? "" : "disabled"}>↑</button><button data-q="down" data-i="${i}" ${i < queue.length - 1 ? "" : "disabled"}>↓</button>
-      <button data-q="rm" data-i="${i}" ${b.invited_on ? "disabled title='Already invited'" : ""}>✕</button></div>`).join("")
+      <button data-q="rm" data-i="${i}" ${b.invited_on ? "disabled title='Already invited'" : "title='Remove from the order'"}>✕</button></div>`).join("")
       : `<div class="li muted small">Add names from the recommendations →</div>`;
-    for (const b of $("aQueue").querySelectorAll("[data-q]")) b.onclick = () => {
-      const i = Number(b.dataset.i);
-      if (b.dataset.q === "rm") queue.splice(i, 1);
-      else { const j = b.dataset.q === "up" ? i - 1 : i + 1; [queue[i], queue[j]] = [queue[j], queue[i]]; }
-      drawQueue(); drawCands();
-    };
+    for (const b of $("aQueue").querySelectorAll("[data-q]")) b.onclick = () => { queue.splice(Number(b.dataset.i), 1); drawQueue(); drawCands(); };
+    for (const c of $("aQueue").querySelectorAll("[data-pick]")) c.onchange = () => { c.checked ? picked.add(c.dataset.pick) : picked.delete(c.dataset.pick); drawInvite(); };
+    for (const g of $("aQueue").querySelectorAll("[data-grip]")) dragRow(g);
+    drawInvite();
+    guard();
     const missing = queue.filter((b) => !b.in_list);
     $("aAddList").classList.toggle("hidden", !missing.length);
     $("aAddList").textContent = `Add ${missing.length} to my Reviewers list now`;
     $("aAddList").disabled = !!S.viewer;
     $("aAddList").title = S.viewer ? "Viewer mode: your Reviewers list cannot be changed" : "Adds them on PaperPlaza, as “Add to list” does";
+  }
+  // The Invite now button and the tick-all link follow the ticks.
+  function drawInvite() {
+    const open = queue.filter(invitable);
+    $("dInvite").textContent = picked.size ? `Invite ${picked.size} selected now…` : open.length ? `Invite all ${open.length} now…` : "Invite now…";
+    const all = open.length > 0 && open.every((b) => picked.has(b.pin));
+    $("aPickAll").classList.toggle("hidden", open.length < 2);
+    $("aPickAll").textContent = all ? "Untick all" : "Tick all";
+    $("aPickAll").onclick = (e) => { e.preventDefault(); if (all) picked.clear(); else for (const b of open) picked.add(b.pin); drawQueue(); };
+  }
+  // Drag a name by its handle to another place in the order (↑ ↓ on the focused handle too).
+  function dragRow(g) {
+    const box = $("aQueue");
+    const move = (i, j) => { const [b] = queue.splice(i, 1); queue.splice(j, 0, b); drawQueue(); drawCands(); };
+    g.onkeydown = (e) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      const i = Number(g.dataset.grip), j = e.key === "ArrowUp" ? i - 1 : i + 1;
+      if (j < 0 || j >= queue.length) return;
+      move(i, j);
+      box.querySelector(`[data-grip="${j}"]`).focus();
+    };
+    g.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const from = Number(g.dataset.grip);
+      const rows = [...box.querySelectorAll(".li[data-row]")];
+      rows[from].classList.add("dragging");
+      g.setPointerCapture(e.pointerId);
+      const line = document.createElement("div");
+      line.className = "dropline";
+      box.appendChild(line);
+      let dest = from;
+      const track = (ev) => {
+        const bb = box.getBoundingClientRect();
+        if (ev.clientY < bb.top + 24) box.scrollTop -= 10; else if (ev.clientY > bb.bottom - 24) box.scrollTop += 10;
+        let at = rows.length;
+        for (let k = 0; k < rows.length; k++) { const r = rows[k].getBoundingClientRect(); if (ev.clientY < r.top + r.height / 2) { at = k; break; } }
+        const edge = at < rows.length ? rows[at].getBoundingClientRect().top : rows[rows.length - 1].getBoundingClientRect().bottom;
+        line.style.top = `${edge - bb.top + box.scrollTop}px`;
+        dest = at > from ? at - 1 : at;
+        // The numbers as they will be.
+        const order = rows.map((_, k) => k);
+        order.splice(dest, 0, order.splice(from, 1)[0]);
+        order.forEach((k, pos) => { const n = rows[k].querySelector(".qn"); if (n) n.textContent = `${pos + 1}.`; });
+      };
+      track(e);
+      g.onpointermove = track;
+      g.onpointerup = g.onpointercancel = () => {
+        g.onpointermove = g.onpointerup = g.onpointercancel = null;
+        line.remove();
+        if (dest !== from) move(from, dest); else drawQueue();
+      };
+    };
   }
   function drawCands() {
     $("aCount").textContent = $("aSearch").value.trim() || $("aMinPin").value.trim() || $("aTitle").value ? `(${matching} of ${total} match, best first)` : `(${total} people, best match first)`;
@@ -1724,14 +1813,52 @@ async function autoForm(pid) {
       drawQueue(); await query();
     } catch (e) { $("dErr").textContent = e.message; }
   };
+  // Unsaved changes (settings, names, order): Close, Escape and the window's
+  // close button ask whether to save them first.
+  const formState = () => JSON.stringify([$("aNeeded").value.trim(), $("aAtOnce").value.trim(), $("aNoAns").checked, $("aDays").value.trim(),
+    $("aAttach").checked, $("aCopy").checked, queue.map((b) => b.pin)]);
+  let savedState = formState();
+  const dirty = () => !!$("aQueue") && formState() !== savedState;
+  guard = () => { if (NATIVE) native({ cmd: "guard", data: dirty() }); };
+  let asking = false;
+  const tryClose = async () => {
+    if (!dirty()) return dlg.close();
+    if (asking) return;
+    asking = true;
+    const n = queue.length;
+    const a = await choose(ex ? `Save the changes to the automatic invitations of ${p.number}?`
+      : `Start the automatic invitations of ${p.number} with ${n} name${n === 1 ? "" : "s"}?`, ex ? "Save" : "Save and start", "Don't save");
+    asking = false;
+    if (a === "alt") { savedState = formState(); guard(); dlg.close(); }
+    else if (a === "yes" && await save()) dlg.close();
+  };
+  // Escape: caught on the key itself (a browser may not let the page stop the
+  // dialog's own closing), and on the cancel event as well.
+  const onKey = (e) => { if (e.key === "Escape" && !e.defaultPrevented && dirty()) { e.preventDefault(); e.stopPropagation(); tryClose(); } };
+  const onCancel = (e) => { if (!e.defaultPrevented && dirty()) { e.preventDefault(); tryClose(); } };
+  dlg.addEventListener("keydown", onKey);
+  dlg.addEventListener("cancel", onCancel);
+  dlg.addEventListener("input", guard);
+  dlg.addEventListener("change", guard);
+  window.onCloseRequest = tryClose;
+  window.unsavedChanges = dirty;
+  dlg.addEventListener("close", () => {
+    dlg.removeEventListener("cancel", onCancel);
+    dlg.removeEventListener("keydown", onKey);
+    dlg.removeEventListener("input", guard);
+    dlg.removeEventListener("change", guard);
+    window.onCloseRequest = null;
+    window.unsavedChanges = null;
+    if (NATIVE) native({ cmd: "guard", data: false });
+  }, { once: true });
   drawQueue(); drawCands();
-  $("dClose").onclick = () => dlg.close();
+  $("dClose").onclick = tryClose;
   const invOpts = () => ({ attach: $("aAttach").checked, copy: $("aCopy").checked });
   $("dInvite").disabled = !!S.viewer;
   $("dInvite").title = S.viewer ? "Viewer mode: no invitation can be sent" : "";
   $("dInvite").onclick = () => {
     $("dErr").textContent = "";
-    const todo = queue.filter((b) => !b.invited_on && !onPaper.has(b.pin));
+    const todo = queue.filter((b) => invitable(b) && (!picked.size || picked.has(b.pin)));
     if (!todo.length) { $("dErr").textContent = "Add reviewers to the invitation order first (people already invited for this version are skipped)."; return; }
     const opts = { ...invOpts(), deadline: $("aDue").value || null };
     $("aConfirm").innerHTML = `<div class="note"><strong>Send ${todo.length} invitation${todo.length === 1 ? "" : "s"} for ${esc(p.number)}?</strong>
@@ -1750,13 +1877,15 @@ async function autoForm(pid) {
         if (j.warning) $("dErr").textContent = j.warning;
         onPaper.clear();
         for (const r of reviews.filter((r) => r.paper_id === pid && !r.from_submission && r.version === version)) onPaper.set(r.pin, r.state);
-        for (const r of j.results) { const b = queue.find((x) => x.pin === r.pin); if (b && r.ok) b.in_list = true; }
+        for (const r of j.results) { const b = queue.find((x) => x.pin === r.pin); if (b && r.ok) { b.in_list = true; b.invited_on = today(); } }
+        picked.clear();
         $("aConfirm").innerHTML = `<div class="note small">${j.results.map((r) => `<div class="${r.ok ? "" : "err"}" style="margin:0">${r.ok ? "✓" : "✗"} ${esc(r.message)}</div>`).join("")}</div>`;
         drawQueue(); drawCands(); render();
       } catch (e) { $("aConfirm").innerHTML = ""; $("dErr").textContent = e.message; }
     };
   };
-  $("dSave").onclick = async () => {
+  // Save the schedule; false when it could not be saved (the reason is shown).
+  async function save() {
     $("dErr").textContent = "";
     const num = (id) => Number($(id).value.trim());
     try {
@@ -1770,8 +1899,11 @@ async function autoForm(pid) {
       $("dClose").onclick = () => dlg.close();
       wireCards();
       render(); loadSchedules();
-    } catch (e) { $("dErr").textContent = e.message; }
-  };
+      guard();
+      return true;
+    } catch (e) { $("dErr").textContent = e.message; return false; }
+  }
+  $("dSave").onclick = () => save();
 }
 
 // ------------------------------------------- menu bar and menu-bar icon

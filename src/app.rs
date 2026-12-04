@@ -124,6 +124,8 @@ struct Win {
     /// The page is waiting for PaperPlaza (sending, reading): closing it, or
     /// quitting, could stop that halfway.
     busy: bool,
+    /// The page has unsaved changes: closing the window asks it first.
+    guard: bool,
 }
 
 /// What a window shows: Docket's page, or a PDF in PDFKit's viewer (as in
@@ -553,7 +555,7 @@ impl Shell {
             })
             .with_download_started_handler(|_, _| false)
             .build(&window)?;
-        self.wins.insert(id, Win { window, view: View::Web(webview), kind: kind.to_string(), file: None, zoom: 1.0, busy: false });
+        self.wins.insert(id, Win { window, view: View::Web(webview), kind: kind.to_string(), file: None, zoom: 1.0, busy: false, guard: false });
         Ok(id)
     }
 
@@ -573,7 +575,7 @@ impl Shell {
             pdf.setDocument(Some(&doc));
         }
         content.addSubview(&pdf);
-        self.wins.insert(id, Win { window, view: View::Pdf(pdf), kind: "pdf".into(), file: Some(path), zoom: 1.0, busy: false });
+        self.wins.insert(id, Win { window, view: View::Pdf(pdf), kind: "pdf".into(), file: Some(path), zoom: 1.0, busy: false, guard: false });
         Ok(id)
     }
 
@@ -710,6 +712,14 @@ impl Shell {
         if id.is_some() && id == self.main {
             return false;
         }
+        // Unsaved changes: the page asks whether to save, then closes itself.
+        if let Some(w) = id.and_then(|i| self.wins.get(&i)).filter(|w| w.guard && !w.busy) {
+            if let View::Web(web) = &w.view {
+                let _ = web.evaluate_script("window.docketEvent && window.docketEvent('close-request', null)");
+            }
+            w.window.set_focus();
+            return true;
+        }
         let busy: Vec<&Win> = self.wins.iter().filter(|(w, x)| x.busy && (id.is_none() || Some(**w) == id)).map(|(_, x)| x).collect();
         for w in &busy {
             if let View::Web(web) = &w.view {
@@ -763,6 +773,11 @@ impl Shell {
             "busy" => {
                 if let Some(w) = self.wins.get_mut(&from) {
                     w.busy = m.data.as_bool().unwrap_or(false);
+                }
+            }
+            "guard" => {
+                if let Some(w) = self.wins.get_mut(&from) {
+                    w.guard = m.data.as_bool().unwrap_or(false);
                 }
             }
             "menus" => {
