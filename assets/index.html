@@ -66,6 +66,7 @@ tr.review.old td { color: var(--muted); }
 th.c-fold, th.c-sel { width: 30px; padding-right: 0; }
 tr.paper td:nth-child(-n+2), tr.review td:nth-child(-n+2) { padding-right: 0; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--chip); }
+.badge.s-ready { background: color-mix(in srgb, var(--ok) 25%, transparent); }
 .badge.s-queued { background: transparent; border: 1px dashed var(--line); color: var(--muted); }
 .s-confirmed { color: var(--accent); } .s-received, .s-submitted { color: var(--ok); } .s-canceled, .s-declined { color: var(--muted); }
 table.asg th:first-child { width: auto; }
@@ -167,6 +168,8 @@ code { background: var(--chip); padding: 0 4px; border-radius: 4px; }
 #menu button:hover:not(:disabled) { background: var(--sel); }
 #menu button.dangerText { color: var(--danger); }
 #menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+#menu .mmemo { color: var(--muted); font-size: 12.5px; padding: 6px 10px 4px; max-width: 340px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memo { color: var(--muted); cursor: help; }
 tr.paper, tr.review, table.asg tbody tr { cursor: context-menu; }
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 12px 0; }
 dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; }
@@ -232,6 +235,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
       <label class="inline" style="margin:0"><input type="checkbox" id="includeAll"> <span id="includeAllLabel">Papers with any status</span></label>
       <span class="spacer"></span>
       <span class="muted" id="counts"></span>
+      <button id="btnDecisions" class="hidden">Decisions</button>
       <button id="btnSched" class="hidden">Automatic invitations</button>
       <button id="btnPending" class="hidden">Site notes to approve</button>
       <button id="btnCsv">Export CSV</button>
@@ -264,6 +268,8 @@ const TOKEN = "__DOCKET_TOKEN__";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let S = {}; let papers = []; let reviews = []; const selected = new Set();
+// Your private memos on reviews of the open journal, by "paper|pin" (kept on this computer only).
+let memos = {};
 let mode = ""; let assignments = []; let schedules = [];
 // Automation state for the menus: paused, site notes on, notes waiting for approval.
 let autoStatus = { paused: false, pending: 0, notes_on: false };
@@ -348,6 +354,8 @@ function popOut(view, query, title, [width, height], inline) {
 function tell(event, data = null) { if (NATIVE) native({ cmd: "broadcast", event, data }); }
 window.docketEvent = (event, data) => {
   if (event === "reviews") { reviews = data; if (!VIEW) { render(); loadAutoStatus(); } if (calRedraw) calRedraw(); }
+  if (event === "memos") { memos = data || {}; if (!VIEW) render(); }
+  if (event === "unselect") { for (const id of data) selected.delete(id); if (!VIEW) render(); }
   if (event === "schedules") loadSchedules().then(() => { if (!VIEW) render(); });
   if (event === "reload" && !VIEW && S.role) load();
   if (event === "paper-closed" && !VIEW && mode === "editor") refreshPaper(data, true);
@@ -575,6 +583,7 @@ async function load(fromCache) {
     folded = new Set(j.folded || []);
     autoStatus.unthanked = j.unthanked || null;
     await loadSchedules();
+    await loadMemos();
     for (const id of [...selected]) if (!reviews.some((r) => r.review_id === id)) selected.delete(id);
     $("warnings").innerHTML = (j.warnings || []).map((w) => `<div>${esc(w)}</div>`).join("");
     $("warnings").classList.toggle("hidden", !(j.warnings || []).length);
@@ -609,8 +618,19 @@ function hasText(fields) {
   const q = $("q").value.trim().toLowerCase();
   return !q || fields.join(" ").toLowerCase().includes(q);
 }
-const matches = (r) => matchesState(r) && hasText([r.reviewer, r.pin, r.review_id, r.paper_id, r.paper_title, r.status_raw]);
+const matches = (r) => matchesState(r) && hasText([r.reviewer, r.pin, r.review_id, r.paper_id, r.paper_title, r.status_raw, memoText(r)]);
 const matchesA = (a) => matchesState(a) && hasText([a.review_id, a.number, a.title, a.authors, a.requested_by, a.requester_role, a.status_raw, a.kind]);
+// Reminders: PaperPlaza's marks (*) and the confirmation requests in the
+// paper's log; messages: those the log records (Contact the reviewer).
+function sentNote(r) {
+  const sent = r.sent || [];
+  const conf = sent.filter((s) => s.kind === "confirm"), msgs = sent.filter((s) => s.kind === "message");
+  const n = Math.max(r.reminders, conf.length);
+  let h = "";
+  if (n) h += ` · <span title="${esc([...conf.map((s) => `Confirmation request: ${fmt(s.date)}`), r.reminders ? `Reminders marked on PaperPlaza: ${r.reminders}` : ""].filter(Boolean).join("\n"))}">reminded${n > 1 ? ` ${n}×` : ""}</span>`;
+  if (msgs.length) h += ` · <span title="${esc(msgs.map((s) => `${fmt(s.date)}: ${s.subject}`).join("\n"))}">${msgs.length} message${msgs.length === 1 ? "" : "s"}</span>`;
+  return h;
+}
 const fmt = (d) => d ? new Date(d + "T12:00:00").toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
 
 function renderAssignments() {
@@ -629,7 +649,7 @@ function renderAssignments() {
       <td>${esc(a.number)} — ${esc(a.title)}<div class="muted small">${esc(a.kind)} · version ${esc(a.version)} · ${esc(a.authors)}</div></td>
       <td>${who}<div class="muted small">${esc(a.requester_role)}</div></td>
       <td class="muted">${esc(a.review_id)}</td>
-      <td><span class="badge s-${esc(st)}">${esc(a.state)}</span> <span class="muted small nowrap">${fmt(a.state_date)}${a.reminders ? " · reminded" : ""}</span></td>
+      <td><span class="badge s-${esc(st)}">${esc(a.state)}</span> <span class="muted small nowrap">${fmt(a.state_date)}${a.reminders ? ` · reminded${a.reminders > 1 ? ` ${a.reminders}×` : ""}` : ""}</span></td>
       <td class="nowrap ${a.overdue ? "overdue" : ""}">${fmt(a.due)}</td>
       <td>${esc(a.recommendation)}</td></tr>`;
   }
@@ -678,8 +698,8 @@ function queuedRow(x) {
     : `<span class="badge s-queued">Queued (${ordinal(x.pos)})</span>${x.sched.state === "paused" ? ` <span class="muted small">automatic invitations paused</span>` : ""}`;
   return `<tr class="review queued ${qSelected.has(k) ? "selected" : ""}" data-queued="${esc(k)}">
     <td></td><td><input type="checkbox" data-qsel="${esc(k)}" ${qSelected.has(k) ? "checked" : ""}></td>
-    <td>${esc(x.reviewer)} <span class="muted small">(${esc(x.pin)})</span></td>
-    <td class="muted">—</td><td>${status}</td><td></td><td></td><td></td></tr>`;
+    <td>${esc(x.reviewer)} <span class="muted small">(${esc(x.pin)})</span>${memoMark(x)}</td>
+    <td class="muted">—</td><td>${status}</td><td></td><td></td></tr>`;
 }
 
 function render() {
@@ -691,7 +711,7 @@ function render() {
   $("counts").textContent = `${papers.length} papers · ${shown.length} of ${reviews.length} reviews shown${qShown.length ? ` · ${qShown.length} queued` : ""}${asOfNote()}`;
   const allShut = papers.length > 0 && papers.every((p) => folded.has(p.id));
   let h = `<table><thead><tr><th class="c-fold"><button class="tog" id="foldAll" title="${allShut ? "Expand" : "Collapse"} every paper">${allShut ? "+" : "−"}</button></th>
-    <th class="c-sel"><input type="checkbox" id="selAll" title="Select all shown"></th><th>Reviewer</th><th>Review</th><th>Status</th><th>Due</th><th title="* marks on PaperPlaza: reminder sent">Rem.</th><th>Rec.</th></tr></thead><tbody>`;
+    <th class="c-sel"><input type="checkbox" id="selAll" title="Select all shown"></th><th>Reviewer</th><th>Review</th><th>Status</th><th>Due</th><th>Rec.</th></tr></thead><tbody>`;
   for (const p of papers) {
     const rs = shown.filter((r) => r.paper_id === p.id);
     const qs = qShown.filter((x) => x.paper_id === p.id);
@@ -704,14 +724,15 @@ function render() {
     const tally = tallyOf(reviews.filter((r) => r.paper_id === p.id));
     h += `<tr class="paper" data-pid="${esc(p.id)}"><td><button class="tog" data-fold="${esc(p.id)}" title="${shut ? "Show" : "Hide"} the reviews">${shut ? "+" : "−"}</button></td>
       <td><input type="checkbox" data-paper="${esc(p.id)}" ${allSel ? "checked" : ""} ${rs.length || qs.length ? "" : "disabled"}></td>
-      <td colspan="6">${esc(p.number)} — ${esc(p.title)}${schedChip(p.id)}
+      <td colspan="5">${esc(p.number)} — ${esc(p.title)}${schedChip(p.id)}
       ${shut ? `<span class="meta small"> · ${rs.length} review${rs.length === 1 ? "" : "s"} shown${tally ? ` (${esc(tally)})` : ""}${qs.length ? ` · ${qs.length} queued` : ""}</span>` : ""}<div class="meta small">${esc(p.kind)} · ${esc(p.status)} · decision due ${esc(p.next_due)} · editor ${esc(p.editor)}
-      · <button class="link small" data-auto="${esc(p.id)}">Find reviewers and invite…</button>
+      ${decisionReady(p) ? `· <span class="badge s-ready">Ready for a decision</span> <button class="link small" data-decide="${esc(p.id)}">Prepare the decision…</button>` : ""}
+      · <button class="link small" data-auto="${esc(p.id)}">${earlierToAsk(p) ? `Re-invite earlier reviewers or find others…` : "Find reviewers and invite…"}</button>
       · ${refreshing.has(p.id) ? `<span class="muted">refreshing…</span>` : `<button class="link small" data-refresh="${esc(p.id)}" title="Read this paper's reviewers again from PaperPlaza">Refresh</button>`}</div></td></tr>`;
     if (shut) continue;
     const all = reviews.filter((r) => r.paper_id === p.id);
     const pq = queued.filter((x) => x.paper_id === p.id);
-    if (!all.length && !pq.length) h += `<tr><td></td><td></td><td colspan="6" class="muted small">No reviews listed.</td></tr>`;
+    if (!all.length && !pq.length) h += `<tr><td></td><td></td><td colspan="5" class="muted small">No reviews listed.</td></tr>`;
     // Reviews grouped by round: this paper's versions, newest first, then previous submissions.
     // Every round keeps its line, even when the filter hides all its reviews (not when searching).
     let rounds = new Map();
@@ -720,7 +741,7 @@ function render() {
     const curKey = roundKey({ from_submission: "", version: paperVersion(p) });
     if (pq.length && !rounds.has(curKey)) rounds = new Map([[curKey, []], ...rounds]);
     const many = rounds.size > 1;
-    if (q && (all.length || pq.length) && !rs.length && !qs.length) h += `<tr><td></td><td></td><td colspan="6" class="muted small">No reviews match the search${$("fState").value === "all" ? "" : " and the filter"}.</td></tr>`;
+    if (q && (all.length || pq.length) && !rs.length && !qs.length) h += `<tr><td></td><td></td><td colspan="5" class="muted small">No reviews match the search${$("fState").value === "all" ? "" : " and the filter"}.</td></tr>`;
     for (const [rk, inRound] of rounds) {
       const list = rs.filter((x) => roundKey(x) === rk);
       const cur = rk === curKey;
@@ -734,13 +755,13 @@ function render() {
         const part = list.length + qList.length < inRound.length + qAll.length ? ` · ${list.length + qList.length} shown` : "";
         const counted = inRound.length ? `${inRound.length} review${inRound.length === 1 ? "" : "s"} (${esc(sum)})` : "no reviews yet";
         h += `<tr class="round"><td>${q ? "" : `<button class="tog" data-round="${esc(key)}" title="${hide ? "Show" : "Hide"} the reviews of this version">${hide ? "+" : "−"}</button>`}</td><td></td>
-          <td colspan="6">${esc(roundLabel(head, p))}<span class="small" style="font-weight:400"> · ${counted}${qAll.length ? ` · ${qAll.length} queued` : ""}${part}</span></td></tr>`;
+          <td colspan="5">${esc(roundLabel(head, p))}<span class="small" style="font-weight:400"> · ${counted}${qAll.length ? ` · ${qAll.length} queued` : ""}${part}</span></td></tr>`;
       }
       if (hide) continue;
       if (!list.length && !qList.length) {
         const label = (FILTERS.editor.find(([v]) => v === $("fState").value) || [, ""])[1];
         const what = [inRound.length ? `${inRound.length} review${inRound.length === 1 ? "" : "s"}` : "", qAll.length ? `${qAll.length} queued` : ""].filter(Boolean).join(" and ");
-        h += `<tr><td></td><td></td><td colspan="6" class="muted small">${what} ${many ? "in this version" : "for this paper"}, none matching the filter “${esc(label)}”.
+        h += `<tr><td></td><td></td><td colspan="5" class="muted small">${what} ${many ? "in this version" : "for this paper"}, none matching the filter “${esc(label)}”.
           <button class="link small" data-showall>Show all reviews</button></td></tr>`;
         continue;
       }
@@ -749,11 +770,10 @@ function render() {
         const old = !isCurrentRound(r, p);
         h += `<tr class="review ${selected.has(r.review_id) ? "selected" : ""} ${old ? "old" : ""}" data-id="${esc(r.review_id)}">
           <td></td><td><input type="checkbox" data-review="${esc(r.review_id)}" ${selected.has(r.review_id) ? "checked" : ""}></td>
-          <td>${esc(r.reviewer)} <span class="muted small">(${esc(r.pin)})</span></td>
+          <td>${esc(r.reviewer)} <span class="muted small">(${esc(r.pin)})</span>${memoMark(r)}</td>
           <td class="muted">${esc(r.review_id)}</td>
-          <td><span class="badge s-${esc(st)}">${esc(r.state)}</span> <span class="muted small nowrap">${fmt(r.state_date)}${r.thanked ? " · thanked" : ""}${unansweredNote(r, p)}</span></td>
+          <td><span class="badge s-${esc(st)}">${esc(r.state)}</span> <span class="muted small nowrap">${fmt(r.state_date)}${sentNote(r)}${r.thanked ? " · thanked" : ""}${unansweredNote(r, p)}</span></td>
           <td class="nowrap ${r.overdue ? "overdue" : ""}">${fmt(r.due)}</td>
-          <td>${r.reminders ? "*".repeat(r.reminders) : ""}</td>
           <td>${esc(r.recommendation)}</td></tr>`;
       }
       for (const x of qList) h += queuedRow(x);
@@ -775,6 +795,10 @@ function render() {
   for (const tr of document.querySelectorAll("tr[data-queued]")) tr.oncontextmenu = (e) => queuedMenu(e, tr.dataset.queued);
   for (const cb of document.querySelectorAll("[data-review]")) cb.onchange = () => { cb.checked ? selected.add(cb.dataset.review) : selected.delete(cb.dataset.review); render(); };
   for (const b of document.querySelectorAll("[data-auto]")) b.onclick = () => pickerWindow(b.dataset.auto);
+  for (const b of document.querySelectorAll("tr.paper [data-decide]")) b.onclick = () => decisionWindow(b.dataset.decide);
+  const ready = mode === "editor" ? papers.filter(decisionReady).length : 0;
+  $("btnDecisions").classList.toggle("hidden", mode !== "editor" || !papers.length);
+  $("btnDecisions").textContent = ready ? `Decisions (${ready} ready)` : "Decisions";
   for (const b of document.querySelectorAll("[data-refresh]")) b.onclick = () => refreshPaper(b.dataset.refresh);
   for (const b of document.querySelectorAll("[data-showall]")) b.onclick = () => { $("fState").value = "all"; render(); };
   for (const b of document.querySelectorAll("[data-round]")) b.onclick = () => { folded.has(b.dataset.round) ? folded.delete(b.dataset.round) : folded.add(b.dataset.round); saveFolded(); render(); };
@@ -806,15 +830,24 @@ $("btnClear").onclick = () => { selected.clear(); qSelected.clear(); render(); }
 $("btnInviteQ").onclick = () => inviteQueued([...qSelected]);
 
 // Right-click a queued name.
+// A revised or resubmitted paper whose earlier reviews came in, and no one
+// asked yet for this version: its reviewers can be invited again.
+function earlierToAsk(p) {
+  const rs = reviews.filter((r) => r.paper_id === p.id);
+  return rs.some((r) => !isCurrentRound(r, p) && isDone(r)) && !rs.some((r) => isCurrentRound(r, p)) && !queuedFor(p).length;
+}
 function queuedMenu(e, k) {
   if (!qSelected.has(k)) { qSelected.clear(); selected.clear(); qSelected.add(k); render(); }
   const x = allQueued().find((y) => qKey(y) === k);
   if (!x) return;
   const n = qSelected.size;
   openMenu(e, [
+    ...memoItems(x),
     { label: n > 1 ? `Invite now (${n} selected)…` : `Invite ${x.reviewer} now…`, disabled: viewerNote(), run: () => inviteQueued([...qSelected]) },
     { label: "Remove from the queue…", disabled: viewerNote(), run: () => removeQueued(x) },
     "-",
+    { label: "Reviewer details…", run: () => reviewerDetails(x.pin, x.reviewer) },
+    memoAction(x),
     { label: "Edit automatic invitations…", run: () => pickerWindow(x.paper_id) },
   ]);
 }
@@ -907,6 +940,11 @@ $("btnCsv").onclick = () => {
 // ---------------------------------------------------------------- dialogs
 const dlg = $("dlg");
 function openDialog(title, body, foot) { dlg.classList.remove("wide"); $("dlgHead").textContent = title; $("dlgBody").innerHTML = body; $("dlgFoot").innerHTML = foot; if (!dlg.open) dlg.showModal(); }
+// Reviews just acted on leave the selection, in every window; failed ones stay.
+function unselect(ids) {
+  for (const id of ids) selected.delete(id);
+  tell("unselect", ids);
+}
 function selectedList() { return reviews.filter((r) => selected.has(r.review_id)); }
 
 for (const b of document.querySelectorAll("#bar [data-act]")) b.onclick = () => ({ contact: () => messageWindow(), extend: extendForm, cancel: cancelForm })[b.dataset.act]();
@@ -1170,7 +1208,7 @@ async function execute(planId) {
   reviews = j.reviews;
   tell("reviews", reviews);
   const ok = j.results.filter((r) => r.ok).length;
-  for (const r of j.results) if (r.ok) selected.delete(r.review_id);
+  unselect(j.results.filter((r) => r.ok).map((r) => r.review_id));
   openDialog(`Done: ${ok} of ${j.results.length} succeeded`, j.results.map((r) => `<div class="item ${r.ok ? "good" : "bad"}">
       <div><strong>${esc(r.reviewer)}</strong> <span class="muted small">review ${esc(r.review_id)} · ${esc(r.paper_id)}</span></div>
       <div class="st">${r.ok ? "✓" : "✗"} ${esc(r.message)}</div></div>`).join("") +
@@ -1186,6 +1224,7 @@ const viewerNote = () => S.viewer ? "Viewer mode: log in without viewer mode to 
 function openMenu(e, items) {
   e.preventDefault();
   menu.innerHTML = items.map((it, i) => it === "-" ? "<hr>"
+    : it.memo !== undefined ? `<div class="mmemo">${esc(it.memo)}</div>`
     : `<button data-m="${i}" class="${it.danger ? "dangerText" : ""}" ${it.disabled ? `disabled title="${esc(it.disabled)}"` : ""}>${esc(it.label)}</button>`).join("");
   menu.classList.remove("hidden");
   menu.style.left = Math.max(4, Math.min(e.clientX, innerWidth - menu.offsetWidth - 8)) + "px";
@@ -1208,7 +1247,8 @@ function paperMenu(e, pid) {
     { label: "Open the manuscript (PDF)", disabled: p && p.download_cmd ? "" : "No manuscript link on the workspace", run: () => openFile({ kind: "manuscript", paper_id: pid }, "the manuscript") },
     { label: "Paper details", run: () => paperWindow(pid) },
     { label: `Read the submitted reviews (${all.filter(isDone).length})`, disabled: all.some(isDone) ? "" : "No submitted reviews", run: () => reviewsWindow(all.filter(isDone).sort((a, b) => roundOrder(a) - roundOrder(b)).map((r) => r.review_id)) },
-    { label: "Find reviewers and invite…", run: () => pickerWindow(pid) },
+    { label: p && earlierToAsk(p) ? "Re-invite earlier reviewers or find others…" : "Find reviewers and invite…", run: () => pickerWindow(pid) },
+    { label: p && decisionReady(p) ? "Prepare the decision (ready)…" : "Prepare the decision…", run: () => decisionWindow(pid) },
     { label: "Refresh this paper", disabled: refreshing.has(pid) ? "Being read again" : "", run: () => refreshPaper(pid) },
     { label: `Message the senior editor${p && p.editor ? ` (${p.editor.replace(/\s*\(\d+\)\s*$/, "")})` : ""}…`, disabled: viewerNote(), run: () => staffWindow(pid) },
     { label: folded.has(pid) ? "Show its reviews" : "Hide its reviews", run: () => { folded.has(pid) ? folded.delete(pid) : folded.add(pid); saveFolded(); render(); } },
@@ -1227,9 +1267,12 @@ function reviewMenu(e, rid) {
   const n = selected.size, many = n > 1 ? ` (${n} selected)` : "";
   const r = reviews.find((x) => x.review_id === rid);
   openMenu(e, [
+    ...memoItems(r),
     { label: `Send a reminder${many}…`, disabled: viewerNote() || (r && isOpen(r) ? "" : "Only for open reviews"), run: () => messageWindow(reminderFor([r])) },
     { label: "Read the review and its attachments", disabled: r && isDone(r) ? "" : "Not submitted yet", run: () => reviewsWindow([rid]) },
     { label: "Review details", run: () => reviewDetails(rid) },
+    { label: "Reviewer details…", disabled: r && r.pin ? "" : "No PIN shown", run: () => reviewerDetails(r.pin, r.reviewer) },
+    memoAction(r),
     "-",
     ...siteMenuItems(),
     "-",
@@ -1342,7 +1385,8 @@ async function siteForm(kind, ids) {
     if (!(await ask(`Send ${who.length} ${K.short}${who.length === 1 ? "" : "s"} through PaperPlaza${letter ? ", with your letter" : ", with PaperPlaza's letter"}?\n\n${who.join("\n")}`, "Send"))) return;
     try {
       const r = await api("site_send", { kind, ids: chosenIds, letter, copy_me: $("sCopy").checked, attach: $("sAttach") ? $("sAttach").checked : false }, "Sending through PaperPlaza…");
-      reviews = r.reviews; seenRev = r.reviews_rev; autoStatus.unthanked = r.unthanked || null; tell("reviews", reviews); if (!VIEW) render(); syncMenus();
+      reviews = r.reviews; seenRev = r.reviews_rev; autoStatus.unthanked = r.unthanked || null; tell("reviews", reviews);
+      unselect(chosenIds); if (!VIEW) render(); syncMenus();
       $("sReport").innerHTML = r.report.map(esc).join("<br>"); $("sReport").classList.remove("hidden");
       for (const b of boxes()) if (chosenIds.includes(b.dataset.sid)) { b.checked = false; b.disabled = true; }
       label();
@@ -1466,8 +1510,67 @@ function reviewDetails(rid) {
     ["Paper", `${esc(r.paper_id)} — ${esc(r.paper_title)}`], ["Version", esc(roundOf(r))], ["Reviewer", `${esc(r.reviewer)} (${esc(r.pin)})`],
     ["Reviewer number", esc(r.reviewer_no)], ["Status", `${esc(r.status_raw)}${r.thanked ? " · thanked" : ""}`],
     ["Due", r.due ? `<span class="${r.overdue ? "overdue" : ""}">${fmt(r.due)}</span>` : ""],
-    ["Reminders", r.reminders ? String(r.reminders) : ""], ["Recommendation", esc(r.recommendation)],
+    ["Reminders", r.reminders ? String(r.reminders) : ""],
+    ["Sent (paper's log)", (r.sent || []).map((s) => `${esc(fmt(s.date))}: ${s.kind === "confirm" ? "confirmation request" : `message “${esc(s.subject)}”`}`).join("<br>")],
+    ["Recommendation", esc(r.recommendation)],
   ]), `<button class="primary" id="dClose">Close</button>`);
+  closeOnly();
+}
+// ------------------------------------------- private memos on reviews
+async function loadMemos() {
+  try { memos = (await api("memos")).memos || {}; } catch { memos = {}; }
+}
+const memoOf = (r) => r && r.pin ? memos[`${r.paper_id}|${r.pin}`] : null;
+const memoText = (r) => { const m = memoOf(r); return m ? m.text : ""; };
+const memoMark = (r) => { const m = memoOf(r); return m ? ` <span class="memo" title="${esc(`Your memo (${m.date}): ${m.text}`)}">✎</span>` : ""; };
+// The memo shown in gray at the top of a review's right-click menu.
+const memoItems = (r) => { const m = memoOf(r); return m ? [{ memo: m.text }, "-"] : []; };
+const memoAction = (r) => ({ label: memoOf(r) ? "Edit the memo…" : "Add a memo…", disabled: r && r.pin ? "" : "No PIN shown", run: () => memoForm(r) });
+function memoForm(r) {
+  const m = memoOf(r);
+  const p = papers.find((x) => x.id === r.paper_id);
+  openDialog(`Memo — ${r.reviewer}, ${p ? p.number : r.paper_id}`,
+    `<textarea id="mmText" rows="4" style="width:100%" maxlength="2000" placeholder="For example: said they will submit by Friday">${esc(m ? m.text : "")}</textarea>
+    <div class="muted small">Only for you: kept on this computer (and in a settings export), never sent to PaperPlaza.${m ? ` Last changed ${esc(m.date)}.` : ""}</div>
+    <div class="err" id="dErr"></div>`,
+    `${m ? `<button id="mmDel">Remove</button>` : ""}<button id="dClose">Cancel</button><button class="primary" id="mmSave">Save</button>`);
+  closeOnly();
+  const t = $("mmText");
+  t.focus(); t.setSelectionRange(t.value.length, t.value.length);
+  const save = async (text) => {
+    try {
+      memos = (await api("memo_save", { paper_id: r.paper_id, pin: r.pin, text })).memos || {};
+      tell("memos", memos); dlg.close(); render();
+    } catch (e) { $("dErr").textContent = e.message; }
+  };
+  $("mmSave").onclick = () => save(t.value);
+  if ($("mmDel")) $("mmDel").onclick = () => save("");
+  t.onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(t.value); } };
+}
+// A reviewer's entry in the PIN database (or your Reviewers list), with their
+// reviews in the table and the automatic invitations that list them.
+async function reviewerDetails(pin, name) {
+  let j;
+  try { j = await api("reviewer_info", { pin }, `Looking up PIN ${pin}…`); } catch (e) { return say(e.message); }
+  const c = j.person;
+  const mails = (c.email || "").split(/[\s,;]+/).filter((m) => m.includes("@"));
+  const theirs = reviews.filter((r) => r.pin === pin);
+  const queued = schedules.filter((s) => s.queue.some((b) => b.pin === pin) && s.state !== "done");
+  const paperNo = (r) => { const p = papers.find((x) => x.id === r.paper_id); return p ? p.number : r.paper_id; };
+  openDialog(`${c.name || name} (${pin})`, kv([
+    ["Name", `${c.title ? `${esc(c.title)} ` : ""}${esc(c.name)}`], ["PIN", esc(c.pin)],
+    ["Affiliation", esc(c.affiliation)],
+    ["E-mail", mails.map((m) => `<a href="mailto:${esc(m)}">${esc(m)}</a>`).join("<br>") || esc(c.email)],
+    ["Keywords", esc(c.keywords)],
+    ["Your Reviewers list", c.in_list ? "yes" : "no"],
+    ["Reviews here", theirs.map((r) => `${esc(paperNo(r))} <span class="muted small">· review ${esc(r.review_id)} · ${esc(r.status_raw)}</span>`).join("<br>")],
+    ["Automatic invitations", queued.map((s) => esc(s.paper_number)).join(", ")],
+    ["Your memos", Object.entries(memos).filter(([k]) => k.endsWith(`|${pin}`)).map(([k, m]) => {
+      const pid = k.slice(0, -pin.length - 1);
+      return `${esc(paperNo({ paper_id: pid }))}: ${esc(m.text)} <span class="muted small">· ${esc(m.date)}</span>`; }).join("<br>")],
+  ]) + `<div class="muted small" style="margin-top:10px">From the PIN database on PaperPlaza${c.in_list ? " (your Reviewers list)" : ""}.</div>`,
+    `${mails.length ? `<button id="dCopy">Copy e-mail</button>` : ""}<button class="primary" id="dClose">Close</button>`);
+  if ($("dCopy")) $("dCopy").onclick = () => navigator.clipboard.writeText(mails.join(", ")).then(() => { $("dCopy").textContent = "Copied"; });
   closeOnly();
 }
 async function paperDetails(pid) {
@@ -1578,6 +1681,7 @@ async function loadAutoStatus() {
   syncMenus();
 }
 $("btnSched").onclick = () => schedList();
+$("btnDecisions").onclick = () => decisionsList();
 $("btnPending").onclick = () => pendingForm();
 $("btnSettings").onclick = () => menuCommand("settings", "");
 
@@ -1643,6 +1747,18 @@ async function autoForm(pid) {
   const version = p.number.split(".").pop();
   const onPaper = new Map(reviews.filter((r) => r.paper_id === pid && !r.from_submission && r.version === version).map((r) => [r.pin, r.state]));
   const queue = ex ? ex.queue.map((b) => ({ ...b, in_list: true })) : [];
+  // Reviewers of earlier versions or of a previous submission (one entry per
+  // person, their reviews oldest first); "available": PaperPlaza offers them again.
+  const past = [];
+  for (const r of info.past || []) {
+    let x = past.find((y) => y.pin === r.pin);
+    if (!x) past.push(x = { pin: r.pin, name: r.name, available: false, reviews: [] });
+    x.available = x.available || r.available;
+    x.reviews.push(r);
+  }
+  const reviewed = (x) => x.reviews.some((r) => /^(receiv|submit)/i.test(r.state));
+  past.sort((a, b) => reviewed(b) - reviewed(a));
+  const pastOk = new Set(past.filter((x) => x.available).map((x) => x.pin));
   const dbDefault = (info.keywords || []).join(" OR ");
   openDialog(`Reviewers and automatic invitations — ${p.number}`, `
     <div class="note small">The tool keeps <em>invited at once</em> reviewers invited or accepted for this version, taking names from the order on the left.
@@ -1667,7 +1783,9 @@ async function autoForm(pid) {
       <div><label>Invitation order <span class="muted small">(the first ones are invited first)</span>
         <button class="link small hidden" id="aPickAll"></button></label><div class="list" id="aQueue" style="position:relative"></div>
         <div class="row" style="margin-top:8px"><button id="aAddList" class="hidden"></button><span class="small" id="aAddMsg"></span></div></div>
-      <div><label>Recommended reviewers <span class="muted small" id="aCount"></span></label>
+      <div>${past.length ? `<div style="margin-bottom:12px"><label>Reviewers of earlier versions <span class="muted small">(${past.length})</span>
+          <button class="link small" id="aPastAll"></button></label><div class="list" id="aPast" style="max-height:220px"></div></div>` : ""}
+        <label>Recommended reviewers <span class="muted small" id="aCount"></span></label>
         <div class="small muted" style="margin-bottom:6px">Paper keywords: ${esc((info.keywords || []).join("; ") || "none found")}.
           Score: shared keywords (rare ones count more) and shared words with the title${info.abstract_text ? " and abstract" : ""}. Conflicts of interest are listed last.</div>
         <div class="row" style="margin:0 0 6px; flex-wrap:nowrap">
@@ -1704,7 +1822,7 @@ async function autoForm(pid) {
         ${b.in_list ? "" : `<div class="small" style="color:var(--warn)">not on your Reviewers list yet (added when invited)</div>`}
         ${b.skipped ? `<div class="small err" style="margin:0">Skipped: ${esc(b.skipped)}</div>` : ""}</div>
       <button data-q="rm" data-i="${i}" ${b.invited_on ? "disabled title='Already invited'" : "title='Remove from the order'"}>✕</button></div>`).join("")
-      : `<div class="li muted small">Add names from the recommendations →</div>`;
+      : `<div class="li muted small">Add names from ${past.length ? "the earlier reviewers or " : ""}the recommendations →</div>`;
     for (const b of $("aQueue").querySelectorAll("[data-q]")) b.onclick = () => { queue.splice(Number(b.dataset.i), 1); drawQueue(); drawCands(); };
     for (const c of $("aQueue").querySelectorAll("[data-pick]")) c.onchange = () => { c.checked ? picked.add(c.dataset.pick) : picked.delete(c.dataset.pick); drawInvite(); };
     for (const g of $("aQueue").querySelectorAll("[data-grip]")) dragRow(g);
@@ -1770,10 +1888,32 @@ async function autoForm(pid) {
       };
     };
   }
+  function drawPast() {
+    if (!$("aPast")) return;
+    const can = (x) => x.available && !inQueue(x.pin) && !onPaper.has(x.pin);
+    $("aPast").innerHTML = past.map((x) => {
+      const why = inQueue(x.pin) ? "in the order" : onPaper.has(x.pin) ? onPaper.get(x.pin) : !x.available ? "not available" : "";
+      const what = x.reviews.map((r) => `${r.from_submission ? `${esc(r.from_submission)} ` : ""}v${esc(r.version)}: ${esc(r.state)}${r.recommendation ? ` (${esc(r.recommendation)})` : ""}`).join(" · ");
+      return `<div class="li"><div class="grow">${esc(x.name)} <span class="muted small">(${esc(x.pin)})</span>
+        <div class="small ${reviewed(x) ? "" : "muted"}" ${reviewed(x) ? `style="color:var(--ok)"` : ""}>${what}</div></div>
+        ${why ? `<span class="muted small">${esc(why)}</span>` : `<button data-padd="${esc(x.pin)}">Add</button>`}</div>`;
+    }).join("");
+    for (const b of $("aPast").querySelectorAll("[data-padd]")) b.onclick = () => addPast([b.dataset.padd]);
+    const again = past.filter((x) => reviewed(x) && can(x));
+    $("aPastAll").classList.toggle("hidden", !again.length);
+    $("aPastAll").textContent = `Add the ${again.length} who sent a review`;
+    $("aPastAll").onclick = (e) => { e.preventDefault(); addPast(again.map((x) => x.pin)); };
+  }
+  // Their box on Request a Review invites them: no need to be on your Reviewers list.
+  function addPast(pins) {
+    for (const pin of pins) { const x = past.find((y) => y.pin === pin); if (x && !inQueue(pin)) queue.push({ pin, name: x.name, invited_on: null, in_list: true }); }
+    drawQueue(); drawCands();
+  }
   function drawCands() {
+    drawPast();
     $("aCount").textContent = $("aSearch").value.trim() || $("aMinPin").value.trim() || $("aTitle").value ? `(${matching} of ${total} match, best first)` : `(${total} people, best match first)`;
     $("aCands").innerHTML = cands.map((c) => {
-      const why = inQueue(c.pin) ? "in the order" : onPaper.has(c.pin) ? onPaper.get(c.pin) : !c.available ? "not available" : "";
+      const why = inQueue(c.pin) ? "in the order" : onPaper.has(c.pin) ? onPaper.get(c.pin) : !c.available && !pastOk.has(c.pin) ? "not available" : "";
       return `<div class="li"><span class="badge" title="Recommendation score (0–100)">${c.score}</span><div class="grow">${esc(c.name)} <span class="muted small">(${c.title ? `${esc(c.title)}, ` : ""}${esc(c.pin)}) · ${esc(c.affiliation)}</span>
         ${c.in_list ? "" : `<span class="small" style="color:var(--warn)"> · not on your list</span>`}
         ${c.conflict ? `<div class="small err" style="margin:0">Possible conflict: ${esc(c.conflict)}</div>` : ""}
@@ -1975,14 +2115,14 @@ async function setAllSchedules(state) {
 async function exportSettings() {
   try {
     const j = await api("settings_export", {}, "Exporting the settings…");
-    say(`Saved as ${j.path} (shown in the ${FILER}).\n\nIt contains your logins and PINs for each site, your journal and role choices, your message templates and signature, your automatic invitations and thank-you notes (with who was already thanked). Passwords are not included: they stay in this ${WIN ? "PC's Credential Manager" : LINUX ? "computer's keyring" : "Mac's Keychain"}, and on the other computer you type each one once.\n\nKeep this file private. On the other computer: File → Import Settings… in Docket.`);
+    say(`Saved as ${j.path} (shown in the ${FILER}).\n\nIt contains your logins and PINs for each site, your journal and role choices, your message templates and signature, your decision templates, your automatic invitations, site notes (with what was already sent) and your memos on reviews. Passwords are not included: they stay in this ${WIN ? "PC's Credential Manager" : LINUX ? "computer's keyring" : "Mac's Keychain"}, and on the other computer you type each one once.\n\nKeep this file private. On the other computer: File → Import Settings… in Docket.`);
   } catch (e) { say(e.message); }
 }
 
 function importSettings() {
   openDialog("Import settings", `
     <div class="note small">Replaces this computer's Docket settings with the ones exported from another computer (File → Export Settings…):
-      logins and PINs, journal and role choices, message templates and signature, automatic invitations and thank-you notes.
+      logins and PINs, journal and role choices, message and decision templates, signature, automatic invitations, site notes and memos on reviews.
       The current settings are first saved in a backup folder, and you are logged out. Passwords are not in the export: type them once at the next login.</div>
     <label for="importFile">Settings file</label><input type="file" id="importFile" accept=".json,application/json">
     <div class="err" id="dErr"></div>`,
@@ -2674,6 +2814,275 @@ function wireCalPanel(fields) {
   sel.onchange = () => { try { localStorage.setItem("docket.dateFormat", sel.value); } catch { /* not kept */ } cal.redraw(); };
 }
 
+// ------------------------------------------------ decisions (drafts only)
+// Docket saves draft decisions on PaperPlaza's decision page and can e-mail
+// the handlers ticked; executing a decision is left to PaperPlaza.
+const currentReviews = (p) => reviews.filter((r) => r.paper_id === p.id && isCurrentRound(r, p));
+const neededFor = (p) => { const s = schedFor(p.id); return (s && s.needed) || (prefs().invite_defaults || {}).needed || 2; };
+// Enough reviews of this version are in, or every request is answered with at least one review.
+function decisionReady(p) {
+  const rs = currentReviews(p), got = rs.filter(isDone).length;
+  return got > 0 && (got >= neededFor(p) || (!rs.some(isOpen) && !queuedFor(p).length));
+}
+// The decision matching the middle recommendation (2N, 3P, …), for this type of paper.
+function suggestDecision(p, offered) {
+  const recs = currentReviews(p).filter(isDone).map((r) => (r.recommendation || "").trim()).filter((x) => /^[1-4]/.test(x));
+  if (!recs.length) return null;
+  const n = recs.map((x) => Number(x[0])).sort((a, b) => a - b);
+  const m = n.length % 2 ? n[(n.length - 1) / 2] : Math.ceil((n[n.length / 2 - 1] + n[n.length / 2]) / 2);
+  const type = /technical note/i.test(p.kind) ? "N" : /paper/i.test(p.kind) ? "P" : "";
+  const pick = offered.find((d) => d.endsWith(`[${m}${type}]`)) || offered.find((d) => d.endsWith(`[${m}]`)) || offered.find((d) => new RegExp(`\\[${m}[A-Z]*\\]$`).test(d));
+  return pick ? { decision: pick, recs, middle: m } : null;
+}
+// The site's form letter named after the decision's code ("AE Decision Letter 2N"),
+// the one for this type of paper when there are several ("… for TNs").
+function letterFor(decision, letters, p) {
+  const code = (decision.match(/\[([^\]]+)\]$/) || [])[1];
+  if (!code) return "";
+  const hits = letters.filter((l) => new RegExp(`(^|\\s)${code.replace(/[^\w]/g, "")}(\\s|$)`).test(l)).sort((a, b) => a.length - b.length);
+  if (hits.length < 2) return hits[0] || "";
+  const tn = /technical note/i.test(p.kind);
+  return hits.find((l) => (tn ? /\bTNs?\b/ : /\bFPs?\b/).test(l)) || hits[0];
+}
+function fillDecision(text, p, page, decision, signature) {
+  const got = currentReviews(p).filter(isDone);
+  const c = (page.corresponding || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const v = {
+    "%correspondingauthor": c.length > 1 ? `${c.slice(1).join(" ")} ${c[0]}` : c[0] || "", "%authors": p.authors, "%paper": p.number, "%paperid": p.id,
+    "%title": p.title, "%papertype": p.kind, "%journal": S.journal ? S.journal.name : "", "%decision": (decision || "").replace(/\s*\[[^\]]*\]$/, ""),
+    "%decisiondue": p.next_due || "", "%reviewcount": String(got.length), "%recommendations": got.map((r) => r.recommendation).filter(Boolean).join(", "),
+    "%today": new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }), "%signature": signature || "",
+  };
+  return text.replace(/%[a-z]+/g, (w) => (w in v ? v[w] : w));
+}
+function decisionWindow(pid) {
+  const p = papers.find((x) => x.id === pid);
+  popOut("decision", { paper: pid }, `Decision — ${p ? p.number : pid}`, [1320, 1000], () => decisionForm(pid));
+}
+// `carry`: the page and the values typed, when coming back from the templates.
+async function decisionForm(pid, carry) {
+  const p = papers.find((x) => x.id === pid);
+  if (!p) return say(`Paper ${pid} is not loaded; reload the list in the main window.`);
+  let page, tpls;
+  try {
+    tpls = await api("decision_templates");
+    page = carry ? carry.page : (await api("decision", { paper_id: pid }, "Reading the decision page from PaperPlaza…")).page;
+  } catch (e) { return say(e.message); }
+  const rs = currentReviews(p).sort((a, b) => Number(a.reviewer_no) - Number(b.reviewer_no));
+  const got = rs.filter(isDone), open = rs.filter(isOpen);
+  const sug = suggestDecision(p, page.decisions);
+  const val = carry ? carry.values : { decision: page.decision || (sug ? sug.decision : ""), report: page.report, cover: page.cover, note: "",
+    yes: page.questions.filter((q) => q.checked).map((q) => q.index), mail: page.handlers.filter((h) => h.checked).map((h) => h.pin) };
+  const tplOpts = (part) => tpls.list.filter((t) => t.part === part).map((t) => `<option>${esc(t.name)}</option>`).join("");
+  openDialog(`Decision — ${p.number}`, `
+    <div class="note small">Docket saves your decision as a <strong>draft</strong> on PaperPlaza's decision page and, with <em>Save and notify</em>, e-mails the people ticked, as PaperPlaza's
+      “Save … and send an e-mail notification” does. It never executes a decision: do that on PaperPlaza once the draft is final.${S.viewer ? "<br><strong>Viewer mode:</strong> nothing can be saved." : ""}</div>
+    <div class="row small" style="margin:8px 0"><strong id="xStatus">${esc(page.status || "No draft decision found")}</strong>${p.next_due ? `<span class="muted">· decision due ${esc(p.next_due)}</span>` : ""}</div>
+    <div id="xDrafts"></div>
+    <div class="cols" style="margin-top:10px">
+      <div>
+        <label>Reviews of this version <span class="muted small">(${got.length} received of ${rs.length})</span> ${got.length ? `<button class="link small" id="xRead">Read them</button>` : ""}</label>
+        <div class="list">${rs.map((r) => `<div class="li"><div class="grow">${esc(r.reviewer)} <span class="muted small">· ${esc(r.state)} ${fmt(r.state_date)}</span></div><strong>${esc(r.recommendation)}</strong></div>`).join("") || `<div class="li muted small">No reviews for this version.</div>`}</div>
+        ${open.length ? `<div class="small" style="color:var(--warn); margin-top:4px">${open.length} still open: PaperPlaza cancels ${open.length === 1 ? "it" : "them"} when the decision is executed.</div>` : ""}
+        <div class="note small" style="margin-top:10px">${sug ? `Suggested from the recommendations ${esc(sug.recs.join(", "))} (middle value ${sug.middle}): <strong>${esc(sug.decision)}</strong> <button class="link small" id="xUse">Use it</button>` : "No suggestion: no recommendation received for this version."}</div>
+        ${page.questions.map((q) => `<label class="inline"><input type="checkbox" data-q="${q.index}" ${val.yes.includes(q.index) ? "checked" : ""}> ${esc(q.text)}</label>`).join("")}
+        <label for="xNote">Confidential note for the editorial staff <span class="muted small">(kept with the draft, not sent to the authors)</span></label>
+        <textarea id="xNote" style="min-height:90px">${esc(val.note)}</textarea>
+        <label>People to notify <span class="muted small">(Save and notify)</span></label>
+        ${page.handlers.map((h) => `<label class="inline"><input type="checkbox" data-mail="${esc(h.pin)}" ${val.mail.includes(h.pin) ? "checked" : ""}> ${esc(h.label)}</label>`).join("<br>")}
+      </div>
+      <div>
+        <label for="xDecision">Decision</label>
+        <select id="xDecision"><option value=""></option>${page.decisions.map((d) => `<option ${d === val.decision ? "selected" : ""}>${esc(d)}</option>`).join("")}</select>
+        ${page.has_report ? `<label for="xReport">Formal report for the authors${page.report_required ? " (required)" : ""}
+          <select id="xRTpl" class="small" style="width:auto; margin-left:8px"><option value="">Insert your template…</option>${tplOpts("report")}</select></label>
+          <textarea id="xReport" style="min-height:200px">${esc(val.report)}</textarea>` : ""}
+        <label for="xCover">Cover message</label>
+        <div class="row" style="margin:0 0 6px">
+          <select id="xLetter" style="width:auto; flex:1"><option value="">Load a PaperPlaza letter…</option>${page.letters.map((l) => `<option>${esc(l)}</option>`).join("")}</select>
+          <select id="xCTpl" style="width:auto"><option value="">Your template…</option>${tplOpts("letter")}</select>
+          <button class="link small" id="xTpls">Edit templates…</button></div>
+        <textarea id="xCover" style="min-height:330px">${esc(val.cover)}</textarea>
+      </div>
+    </div>
+    <div class="small" id="xMsg"></div><div class="err" id="dErr"></div>`,
+    `<button id="dClose">Close</button><label class="inline small" id="xOverBox" style="margin:0 8px"><input type="checkbox" id="xOver" checked> <span id="xOverText"></span></label>
+     <button id="xSave"></button><button class="primary" id="xSend"></button>`);
+  dlg.classList.add("wide");
+  const read = () => ({ decision: $("xDecision").value, report: $("xReport") ? $("xReport").value : "", cover: $("xCover").value, note: $("xNote").value,
+    yes: [...document.querySelectorAll("[data-q]")].filter((c) => c.checked).map((c) => Number(c.dataset.q)),
+    mail: [...document.querySelectorAll("[data-mail]")].filter((c) => c.checked).map((c) => c.dataset.mail) });
+  let saved = JSON.stringify(carry ? carry.saved : read());
+  const dirty = () => !!$("xCover") && JSON.stringify(read()) !== saved;
+  function drawPage() {
+    $("xStatus").textContent = page.status || "No draft decision found";
+    $("xDrafts").innerHTML = page.drafts.length ? `<details class="small"><summary>Drafts so far and their confidential notes (${page.drafts.length})</summary>${page.drafts.map((d) =>
+      `<div class="item"><div><strong>Draft ${d.number}</strong> · ${esc(d.decision)} · ${esc(d.by)} <span class="muted">· ${esc(d.when)}</span></div>${d.note ? `<pre>${esc(d.note)}</pre>` : ""}</div>`).join("")}</details>` : "";
+    $("xOverBox").classList.toggle("hidden", !page.current || !page.new_draft);
+    $("xOverText").textContent = `Overwrite draft ${page.current}`;
+    const over = page.current && $("xOver").checked;
+    $("xSave").textContent = `Save as draft ${over || !page.new_draft ? page.current : page.new_draft}`;
+    $("xSend").textContent = page.notify_draft ? `Save as draft ${page.notify_draft} and notify…` : "Save and notify…";
+    $("xSave").disabled = !!S.viewer || !(over || page.new_draft);
+    $("xSend").disabled = !!S.viewer || !page.notify_draft;
+  }
+  drawPage();
+  $("xOver").onchange = drawPage;
+  if ($("xRead")) $("xRead").onclick = () => reviewsWindow(got.map((r) => r.review_id));
+  // Put text in a field: replaced when empty, else as chosen.
+  async function put(id, text, what) {
+    const el = $(id);
+    if (el.value.trim() && el.value !== text) {
+      const a = await choose(`Replace the ${what} with this text, or add it at the end?`, "Replace", "Add at the end");
+      if (a === "no") return;
+      el.value = a === "yes" ? text : `${el.value.replace(/\s+$/, "")}\n\n${text}`;
+    } else el.value = text;
+    el.dispatchEvent(new Event("input"));
+  }
+  async function loadLetter(name) {
+    $("dErr").textContent = "";
+    try { const j = await api("decision_letter", { paper_id: pid, letter: name }, "Loading PaperPlaza's letter…"); await put("xCover", j.cover, "cover message"); }
+    catch (e) { $("dErr").textContent = e.message; }
+  }
+  $("xLetter").onchange = async () => { const n = $("xLetter").value; $("xLetter").value = ""; if (n) await loadLetter(n); };
+  const fromTpl = (sel, part, field, what) => { $(sel).onchange = async () => {
+    const t = tpls.list.find((x) => x.part === part && x.name === $(sel).value); $(sel).value = "";
+    if (t) await put(field, fillDecision(t.body, p, page, $("xDecision").value, tpls.signature), what);
+  }; };
+  fromTpl("xCTpl", "letter", "xCover", "cover message");
+  if ($("xRTpl")) fromTpl("xRTpl", "report", "xReport", "report");
+  if ($("xUse")) $("xUse").onclick = async () => {
+    $("xDecision").value = sug.decision;
+    const l = letterFor(sug.decision, page.letters, p);
+    if (l && !S.viewer && (!$("xCover").value.trim() || (await ask(`Also load PaperPlaza's letter “${l}”?`, "Load")))) await loadLetter(l);
+  };
+  $("xTpls").onclick = () => { const values = read(); decisionTemplatesForm(() => decisionForm(pid, { page, values, saved: JSON.parse(saved) })); };
+  // A new decision with a suggestion: its letter is loaded at once.
+  if (!carry && !page.decision && !page.cover.trim() && sug && !S.viewer) {
+    const l = letterFor(sug.decision, page.letters, p);
+    if (l) { await loadLetter(l); saved = JSON.stringify({ ...JSON.parse(saved), cover: $("xCover").value }); }
+  }
+  async function save(notify) {
+    $("dErr").textContent = ""; $("xMsg").textContent = "";
+    const v = read();
+    if (notify) {
+      const who = page.handlers.filter((h) => v.mail.includes(h.pin)).map((h) => h.label);
+      if (!who.length) { $("dErr").textContent = "Tick at least one person to notify."; return false; }
+      if (!(await ask(`Save as draft ${page.notify_draft} on PaperPlaza and e-mail:\n\n${who.join("\n")}\n\nThe decision is not executed.`, "Save and notify"))) return false;
+    }
+    const draft = { decision: v.decision, report: page.has_report ? v.report : null, cover: v.cover, note: v.note, yes: v.yes, mail_to: v.mail, notify, overwrite: !!page.current && $("xOver").checked };
+    try {
+      let j = await api("decision_save", { paper_id: pid, draft }, "Saving the draft on PaperPlaza…");
+      if (j.confirm) {
+        if (!(await ask(`PaperPlaza asks:\n\n${j.confirm}`, "Save anyway"))) return false;
+        j = await api("decision_save", { paper_id: pid, draft, confirmed: true }, "Saving the draft on PaperPlaza…");
+      }
+      if (j.page) page = j.page;
+      saved = JSON.stringify(v);
+      drawPage(); guard();
+      $("xMsg").textContent = j.saved;
+      return true;
+    } catch (e) { $("dErr").textContent = e.message; return false; }
+  }
+  $("xSave").onclick = () => save(false);
+  $("xSend").onclick = () => save(true);
+  // Closing with changes not saved asks first (Close, Escape, the window's close button).
+  const guard = () => { if (NATIVE) native({ cmd: "guard", data: dirty() }); };
+  let asking = false;
+  const tryClose = async () => {
+    if (!dirty()) return dlg.close();
+    if (asking) return;
+    asking = true;
+    const a = await choose(`Save the draft decision of ${p.number} on PaperPlaza?`, "Save draft", "Don't save");
+    asking = false;
+    if (a === "alt") { saved = JSON.stringify(read()); guard(); dlg.close(); } else if (a === "yes" && !$("xSave").disabled && (await save(false))) dlg.close();
+  };
+  const onKey = (e) => { if (e.key === "Escape" && !e.defaultPrevented && dirty()) { e.preventDefault(); e.stopPropagation(); tryClose(); } };
+  const onCancel = (e) => { if (!e.defaultPrevented && dirty()) { e.preventDefault(); tryClose(); } };
+  dlg.addEventListener("keydown", onKey, true);
+  dlg.addEventListener("cancel", onCancel);
+  dlg.addEventListener("input", guard);
+  dlg.addEventListener("change", guard);
+  window.onCloseRequest = tryClose;
+  window.unsavedChanges = dirty;
+  const stop = () => {
+    dlg.removeEventListener("keydown", onKey, true); dlg.removeEventListener("cancel", onCancel);
+    dlg.removeEventListener("input", guard); dlg.removeEventListener("change", guard);
+    window.onCloseRequest = null; window.unsavedChanges = null;
+    if (NATIVE) native({ cmd: "guard", data: false });
+  };
+  dlg.addEventListener("close", stop, { once: true });
+  // Leaving for the templates editor: this form is rebuilt from what was typed.
+  $("xTpls").addEventListener("click", stop, { capture: true });
+  $("dClose").onclick = tryClose;
+  guard();
+}
+async function decisionTemplatesForm(back) {
+  let t;
+  try { t = await api("decision_templates"); } catch (e) { return say(e.message); }
+  let list = t.list.map((x) => ({ ...x })), cur = list.length ? 0 : -1;
+  const saved = () => JSON.stringify(t.list);
+  openDialog("Decision templates", `
+    <div class="note small">Your texts for the formal report and the cover message of decision drafts. Choose one in the decision window to insert it, filled in for the paper.
+      PaperPlaza's own letters stay available there too. <code>%signature</code> is the one of the message templates.</div>
+    <div class="cols" style="margin-top:12px">
+      <div><label>Templates</label><div class="list" id="tList"></div>
+        <div class="row" style="margin-top:8px"><button id="tAdd">New</button><button id="tDup">Duplicate</button><button id="tDel">Delete</button></div>
+        <button class="link small" id="tReset" style="margin-top:8px">Restore the default templates</button></div>
+      <div><label for="tName">Name</label><input id="tName" type="text">
+        <label for="tPart">For</label><select id="tPart"><option value="report">the formal report</option><option value="letter">the cover message</option></select>
+        <label for="tBody">Text</label><textarea id="tBody" style="min-height:260px"></textarea></div>
+    </div>
+    <details style="margin-top:6px" open><summary class="small">Placeholders (click one to insert it)</summary><div style="margin-top:6px; line-height:2">${t.placeholders.map((x) => `<button class="chip ph" data-ph="${esc(x.name)}" title="${esc(x.about)}">${esc(x.name)}</button>`).join(" ")}</div>
+      <div class="small muted" style="margin-top:6px">${t.placeholders.map((x) => `<code>${esc(x.name)}</code> ${esc(x.about)}`).join(" · ")}</div></details>
+    <div class="small" id="tMsg"></div><div class="err" id="dErr"></div>`,
+    `<button id="dBack">Back</button><button class="primary" id="tSave">Save</button>`);
+  function keep() { if (list[cur]) Object.assign(list[cur], { name: $("tName").value, part: $("tPart").value, body: $("tBody").value }); }
+  function draw() {
+    $("tList").innerHTML = list.map((x, i) => `<div class="li" data-t="${i}" style="cursor:pointer; ${i === cur ? "background:var(--sel)" : ""}">${esc(x.name || "(no name)")} <span class="muted small">· ${x.part === "report" ? "report" : "cover message"}</span></div>`).join("") || `<div class="li muted small">No templates.</div>`;
+    for (const el of $("tList").querySelectorAll("[data-t]")) el.onclick = () => { keep(); cur = Number(el.dataset.t); draw(); };
+    const x = list[cur];
+    for (const id of ["tName", "tPart", "tBody"]) $(id).disabled = !x;
+    $("tName").value = x ? x.name : ""; $("tPart").value = x ? x.part : "report"; $("tBody").value = x ? x.body : "";
+    $("tDel").disabled = $("tDup").disabled = !x;
+  }
+  $("tAdd").onclick = () => { keep(); list.push({ name: `New template ${list.length + 1}`, part: "report", body: "" }); cur = list.length - 1; draw(); $("tName").select(); };
+  $("tDup").onclick = () => { keep(); list.splice(cur + 1, 0, { ...list[cur], name: `${list[cur].name} (copy)` }); cur += 1; draw(); };
+  $("tDel").onclick = async () => { if (!(await ask(`Delete the template “${list[cur].name}”?`, "Delete"))) return; list.splice(cur, 1); cur = Math.min(cur, list.length - 1); draw(); };
+  $("tReset").onclick = () => {
+    keep();
+    for (const d of t.defaults) { const i = list.findIndex((x) => x.name === d.name); if (i >= 0) list[i] = { ...d }; else list.push({ ...d }); }
+    draw(); $("tMsg").textContent = "Default templates restored (your other templates are kept). Click Save to keep this.";
+  };
+  $("tPart").onchange = () => { keep(); draw(); };
+  wireChips(["tBody"]);
+  $("tSave").onclick = async () => {
+    keep(); $("dErr").textContent = ""; $("tMsg").textContent = "";
+    try { const j = await api("decision_templates_save", { list }); t.list = j.list; list = j.list.map((x) => ({ ...x })); $("tMsg").textContent = "Saved."; draw(); }
+    catch (e) { $("dErr").textContent = e.message; }
+  };
+  $("dBack").onclick = async () => { keep(); if (JSON.stringify(list) !== saved() && !(await ask("Leave without saving your changes?", "Leave"))) return; back(); };
+  draw();
+}
+// The papers of the list with their reviews of this version, those ready for a decision first.
+function decisionsList() {
+  const due = (p) => { const d = Date.parse(p.next_due); return Number.isNaN(d) ? Infinity : d; };
+  const rows = papers.map((p) => ({ p, rs: currentReviews(p) })).sort((a, b) => decisionReady(b.p) - decisionReady(a.p) || due(a.p) - due(b.p));
+  openDialog("Decisions", `
+    <div class="note small">Ready for a decision: ${"at least the number of reviewers needed (automatic invitations, else Settings → Invitations)"} have sent their review of the current version, or every request is answered with at least one review.
+      <em>Prepare…</em> opens the decision window: the draft is saved on PaperPlaza, never executed.</div>
+    <table style="margin-top:10px"><thead><tr><th>Paper</th><th>Reviews of this version</th><th>Decision due</th><th></th></tr></thead><tbody>
+    ${rows.map(({ p, rs }) => { const got = rs.filter(isDone).length, open = rs.filter(isOpen).length; return `<tr>
+      <td>${esc(p.number)} — ${esc(p.title)}</td>
+      <td class="nowrap">${got} received of ${neededFor(p)} needed${open ? ` · ${open} open` : ""} ${decisionReady(p) ? `<span class="badge s-ready">Ready</span>` : ""}</td>
+      <td class="nowrap">${esc(p.next_due || "")}</td>
+      <td><button data-decide="${esc(p.id)}">Prepare…</button></td></tr>`; }).join("") || `<tr><td colspan="4" class="muted">No papers loaded.</td></tr>`}
+    </tbody></table>`, `<button class="primary" id="dClose">Close</button>`);
+  dlg.classList.add("wide");
+  for (const b of document.querySelectorAll("[data-decide]")) b.onclick = () => { dlg.close(); decisionWindow(b.dataset.decide); };
+  closeOnly();
+}
+
 // A window of the app showing one dialog: its content comes from what the
 // main window loaded (nothing is read again from PaperPlaza).
 async function bootView() {
@@ -2701,6 +3110,7 @@ async function bootView() {
     settings: () => settingsForm(PARAMS.get("tab") || ""),
     site: () => siteForm(PARAMS.get("kind"), ids),
     calendar: () => calendarForm(),
+    decision: () => decisionForm(PARAMS.get("paper")),
   }[VIEW];
   if (open) await open();
   if (!dlg.open) {

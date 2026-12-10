@@ -327,9 +327,10 @@ pub fn save_config(c: &Config) -> Result<()> {
 
 /// The files of the settings folder that move to another computer: logins,
 /// PINs, choices and preferences, the message templates and signature, the
-/// schedules, the site notes and what was already sent.
+/// schedules, the site notes and what was already sent, the decision
+/// templates and the private memos on reviews.
 /// Passwords stay in the Keychain.
-const SETTINGS_FILES: [&str; 4] = ["config.json", "templates.json", "schedules.json", "notes.json"];
+const SETTINGS_FILES: [&str; 6] = ["config.json", "templates.json", "schedules.json", "notes.json", "decision_templates.json", "memos.json"];
 const SETTINGS_FORMAT: &str = "Docket settings";
 
 /// All settings in one JSON document.

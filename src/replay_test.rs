@@ -105,6 +105,11 @@ pub(crate) fn serve(dir: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
                 (_, "SendRemindersAll") => "Send Review Reminders.html",
                 (_, "RequestConfirmationsAll") => "Request Review Confirmations.html",
                 (_, "RequestReview") => "Request a Review.html",
+                (_, "Log") => "Log report.html",
+                // The decision page; the page after saving was not saved: the same page is answered.
+                (_, "ManageDecision" | "LoadFormLetter") => "Publication Decision_v1.html",
+                (_, c) if c.starts_with("SaveAsDraft") || c.starts_with("SaveAndSendAs") => "Publication Decision_v1.html",
+                (p, _) if p.ends_with("decision_aja.pl") => "VERSION",
                 (_, "Details") => "Database Entry of IEEE-TAC Submission 26-2586. - Details.html",
                 (_, "Reviewers") => "Reviewers List - 2.html",
                 (p, _) if p.contains("/pins.pl?") && p.contains("AddReviewers=ON") => "Add PINs to Your Reviewers List.html",
@@ -124,6 +129,7 @@ pub(crate) fn serve(dir: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
             let html = match file {
                 "START" => START.to_string(),
                 "AJAX" => "2026-11-03 10:00:00&October 13, 2026".to_string(),
+                "VERSION" => "None found".to_string(),
                 "NOTFOUND" => "<html><title>Not found</title></html>".to_string(),
                 f => {
                     let bytes = std::fs::read(format!("{dir}/{f}")).unwrap();
@@ -131,6 +137,8 @@ pub(crate) fn serve(dir: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
                 }
             };
             let html = html.replace("https://css.paperplaza.net", &base2).replace("http://css.paperplaza.net", &base2);
+            // The saved Request a Review page is of another paper: served as the paper's own.
+            let html = if file == "Request a Review.html" { html.replace(&x("request_page.paper"), &x("paper.id")) } else { html };
             let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(&html);
             let resp = tiny_http::Response::from_data(bytes.into_owned())
                 .with_header("Content-Type: text/html; charset=windows-1252".parse::<tiny_http::Header>().unwrap());
@@ -657,6 +665,44 @@ fn contact_staff() {
 
 #[test]
 #[ignore]
+fn past_reviewers() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/Request a Review.html")).unwrap()).0.into_owned();
+    let page = crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/requestreview.pl", html);
+    let past = crate::papercept::past_reviewers_in(&page.doc());
+    assert_eq!(past.len(), xn("request_page.past.count"));
+    assert!(past.iter().all(|p| p.from_submission == x("request_page.past.from") && p.available && !p.review_id.is_empty() && !p.name.is_empty()));
+    assert_eq!(past.iter().filter(|p| p.state == "Received").count(), xn("request_page.past.received"));
+    let p = past.iter().find(|p| p.pin == x("request_page.past.pin")).unwrap();
+    assert_eq!(p.recommendation, x("request_page.past.recommendation"));
+    // Their boxes come before the Reviewers list's: inviting uses them.
+    let form = page.form().unwrap();
+    assert!(past.iter().all(|p| form.get(&format!("Include{}", p.pin)).is_some_and(|c| !c.disabled)));
+}
+
+#[test]
+#[ignore]
+fn paper_log() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/Log report.html")).unwrap()).0.into_owned();
+    let page = crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/log.pl", html);
+    assert_eq!(page.hidden("Submission_ID"), Some(x("log.paper")));
+    let log = crate::papercept::parse_log(&page);
+    let all: Vec<&crate::model::Sent> = log.values().flatten().collect();
+    assert_eq!(all.iter().filter(|s| s.kind == "confirm").count(), xn("log.confirm"));
+    assert_eq!(all.iter().filter(|s| s.kind == "message").count(), xn("log.messages"));
+    // A row whose shown time is left empty (same second as the row above) still has its date.
+    let c = &log[&x("log.confirm_id")];
+    assert_eq!((c.len(), c[0].kind, c[0].date.to_string()), (1, "confirm", x("log.confirm_date")));
+    // A confirmation request, then a message: oldest first, with the subject.
+    let both = &log[&x("log.both_id")];
+    assert_eq!(both.iter().map(|s| s.kind).collect::<Vec<_>>(), ["confirm", "message"]);
+    assert_eq!(both[1].subject, x("log.subject"));
+    assert!(all.iter().all(|s| (s.kind == "confirm") == s.subject.is_empty()));
+}
+
+#[test]
+#[ignore]
 fn site_notes() {
     use crate::notes::{Kind, Notes, Repeat, Rule, ThanksSettings};
     let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
@@ -870,4 +916,96 @@ fn marks_after_the_pin() {
         assert_eq!((&a.reviewer, &a.pin, &a.first_name, &a.last_name), (&b.reviewer, &b.pin, &b.first_name, &b.last_name));
         assert!(!a.reviewer.contains('§') && !a.first_name.contains('('));
     }
+}
+
+
+#[test]
+#[ignore]
+fn decision_save() {
+    use crate::model::DecisionDraft;
+    use crate::papercept::DecisionSave;
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    let (base, seen) = serve(dir);
+    let mut s = editor(&base, false);
+    let paper = the_paper(&mut s);
+    let d = s.load_decision(&paper).unwrap();
+    assert_eq!(d.current, xv("decision.v1.current").as_u64().unwrap() as u32);
+    let draft = DecisionDraft { decision: d.decision.clone(), report: Some(d.report.clone()), cover: d.cover.clone(), overwrite: true, ..Default::default() };
+    // Overwriting the current draft with what it holds: confirmed on the page read again.
+    let before = seen.lock().unwrap().len();
+    match s.save_decision(&paper, &draft, false).unwrap() {
+        DecisionSave::Saved(m, _) => assert!(m.starts_with(&format!("Saved as draft {}", d.current)), "{m}"),
+        DecisionSave::Confirm(q) => panic!("asked {q}"),
+    }
+    let sent = seen.lock().unwrap()[before..].to_vec();
+    let cmd_of = |x: &Seen| multipart_value(&String::from_utf8_lossy(&x.body), "Command").unwrap_or_default();
+    let save = sent.iter().find(|x| cmd_of(x) == format!("SaveAsDraft{}", d.current)).expect("the save was sent");
+    let body = String::from_utf8_lossy(&save.body).to_string();
+    assert!(save.content_type.starts_with("multipart"));
+    assert_eq!(multipart_value(&body, "Publication_decision").as_deref(), Some(d.decision.as_str()));
+    assert!(multipart_value(&body, &format!("MailTo{}", x("decision.v1.se_pin"))).is_none(), "no one is notified without notify");
+    assert!(!sent.iter().any(|x| x.path.ends_with("decision_aja.pl")), "overwriting has no version check");
+    assert!(!sent.iter().any(|x| cmd_of(x) == "SubmitDecision"), "never executed");
+    // A new draft: version check first, then the page read again does not show it.
+    let before = seen.lock().unwrap().len();
+    let err = s.save_decision(&paper, &DecisionDraft { overwrite: false, ..draft.clone() }, false).unwrap_err();
+    assert!(format!("{err:#}").contains("did not confirm"), "{err:#}");
+    let sent = seen.lock().unwrap()[before..].to_vec();
+    let check = sent.iter().find(|x| x.path.ends_with("decision_aja.pl")).expect("version checked");
+    assert!(String::from_utf8_lossy(&check.body).contains(&format!("checkVersion={}", xv("decision.v1.new"))));
+    // Notify: the senior editor ticked, the others not.
+    let before = seen.lock().unwrap().len();
+    let notify = DecisionDraft { notify: true, mail_to: vec![x("decision.v1.se_pin")], ..draft.clone() };
+    assert!(matches!(s.save_decision(&paper, &notify, false).unwrap(), DecisionSave::Saved(m, _) if m.contains("e-mailed")));
+    let sent = seen.lock().unwrap()[before..].to_vec();
+    let body = sent.iter().find(|x| cmd_of(x).starts_with("SaveAndSendAs")).map(|x| String::from_utf8_lossy(&x.body).to_string()).unwrap();
+    assert_eq!(multipart_value(&body, &format!("MailTo{}", x("decision.v1.se_pin"))).as_deref(), Some("ON"));
+    assert_eq!(body.matches("name=\"MailTo").count(), 1);
+    // Unknown decision or no recipient: refused before anything is sent.
+    assert!(s.save_decision(&paper, &DecisionDraft { decision: "Accept everything".into(), ..draft.clone() }, false).is_err());
+    assert!(s.save_decision(&paper, &DecisionDraft { notify: true, mail_to: vec![], ..draft.clone() }, false).is_err());
+    // Viewer mode: refused.
+    let mut v = editor(&base, true);
+    let paper = the_paper(&mut v);
+    assert!(v.load_decision(&paper).is_ok(), "the page can be read in viewer mode");
+    assert!(v.save_decision(&paper, &draft, false).is_err());
+}
+
+#[test]
+#[ignore]
+fn decision_pages() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    let read = |v: u32| {
+        let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/Publication Decision_v{v}.html")).unwrap()).0.into_owned();
+        crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/decision.pl", html)
+    };
+    let n = |k: &str| xv(k).as_u64().unwrap() as u32;
+    // A draft saved, a report required.
+    let p1 = read(1);
+    let d = crate::papercept::parse_decision(&p1);
+    assert_eq!((d.current, d.has_report, d.report_required), (n("decision.v1.current"), true, true));
+    assert!(d.status.starts_with("Draft ") && !d.report.is_empty() && !d.cover.is_empty());
+    assert!(d.decision.ends_with(&x("decision.v1.code")) && d.decisions.contains(&d.decision));
+    assert_eq!((d.decisions.len(), d.letters.len(), d.drafts.len()), (xn("decision.v1.decisions"), xn("decision.v1.letters"), xn("decision.v1.drafts")));
+    assert_eq!(d.corresponding, x("paper.authors.corresponding"));
+    assert_eq!(d.handlers.len(), 2);
+    assert!(d.handlers.iter().any(|h| h.pin == x("decision.v1.se_pin") && h.label.ends_with("Senior Editor") && h.checked));
+    assert_eq!((d.new_draft, d.notify_draft), (Some(n("decision.v1.new")), Some(n("decision.v1.notify"))));
+    // A new draft goes through the site's version check; "save and send" over the current one does not.
+    let (url, body) = crate::papercept::version_check_pub(&p1, &format!("SaveAsDraft{}", d.new_draft.unwrap())).unwrap();
+    assert!(url.ends_with("/decision_aja.pl") && body.contains(&format!("checkVersion={}", d.new_draft.unwrap())) && body.contains("Submission_ID="));
+    assert!(crate::papercept::version_check_pub(&p1, &format!("SaveAndSendAs{}", d.current)).is_none());
+    // No report, a yes/no question, several drafts with a confidential note.
+    let d = crate::papercept::parse_decision(&read(2));
+    assert_eq!((d.current, d.has_report), (n("decision.v2.current"), false));
+    assert_eq!(d.questions.iter().map(|q| (q.index, q.text.clone(), q.checked)).collect::<Vec<_>>(), [(1, x("decision.v2.question"), false)]);
+    assert_eq!((d.decisions.len(), d.drafts.len()), (xn("decision.v2.decisions"), xn("decision.v2.drafts")));
+    assert!(d.drafts.iter().all(|e| (e.number == n("decision.v2.noted_draft")) != e.note.is_empty() && e.when.ends_with("Time") && !e.by.is_empty()));
+    assert_eq!((d.new_draft, d.notify_draft), (Some(n("decision.v2.new")), Some(n("decision.v2.notify"))));
+    // No draft yet: both links check the version.
+    let p4 = read(4);
+    let d = crate::papercept::parse_decision(&p4);
+    assert_eq!((d.current, d.status.as_str(), d.report_required, d.decision.as_str()), (0, "No draft decision found", true, ""));
+    assert_eq!((d.new_draft, d.notify_draft), (Some(n("decision.v4.new")), Some(n("decision.v4.notify"))));
+    assert!(crate::papercept::version_check_pub(&p4, "SaveAndSendAs1").is_some());
 }

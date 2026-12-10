@@ -231,6 +231,7 @@ mod tests {
             overdue: true,
             recommendation: String::new(),
             from_submission: String::new(),
+            sent: Vec::new(),
         }
     }
 
@@ -251,6 +252,92 @@ mod tests {
         for t in Templates::defaults().list {
             check(&t.subject).unwrap();
             check(&t.body).unwrap();
+        }
+    }
+}
+
+/// Your own texts for decision drafts: the formal report for the authors
+/// ("report") or the cover message ("letter"). Filled in the decision
+/// window, from what it shows of the paper and its reviews.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionTemplate {
+    pub name: String,
+    pub part: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionTemplates {
+    pub list: Vec<DecisionTemplate>,
+}
+
+/// The placeholders of decision templates, with what they stand for.
+pub const DECISION_PLACEHOLDERS: &[(&str, &str)] = &[
+    ("%correspondingauthor", "corresponding author, e.g. Jane Doe"),
+    ("%authors", "paper authors"),
+    ("%paper", "paper number with version, e.g. 26-1234.1"),
+    ("%paperid", "submission ID, e.g. 26-1234"),
+    ("%title", "paper title"),
+    ("%papertype", "type of submission, e.g. Technical Note"),
+    ("%journal", "journal name"),
+    ("%decision", "the decision chosen"),
+    ("%decisiondue", "date the decision is due"),
+    ("%reviewcount", "number of reviews received for this version"),
+    ("%recommendations", "the reviewers' recommendations, e.g. 2N, 3N"),
+    ("%today", "today's date"),
+    ("%signature", "your signature (set in the message templates window)"),
+];
+
+fn decision_path() -> std::path::PathBuf {
+    creds::config_dir().join("decision_templates.json")
+}
+
+impl DecisionTemplates {
+    pub fn load() -> DecisionTemplates {
+        std::fs::read(decision_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(DecisionTemplates::defaults)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let known: Vec<&str> = DECISION_PLACEHOLDERS.iter().map(|(p, _)| *p).collect();
+        for t in &self.list {
+            if t.name.trim().is_empty() {
+                bail!("every template needs a name");
+            }
+            if !["report", "letter"].contains(&t.part.as_str()) {
+                bail!("“{}”: a template is for the report or for the cover message", t.name);
+            }
+            let bad: Vec<&str> = WORD.find_iter(&t.body).map(|m| m.as_str()).filter(|w| !known.contains(w)).collect();
+            if !bad.is_empty() {
+                bail!("“{}”: unknown placeholder{} {}", t.name, if bad.len() == 1 { "" } else { "s" }, bad.join(", "));
+            }
+        }
+        let mut names: Vec<&str> = self.list.iter().map(|t| t.name.trim()).collect();
+        names.sort();
+        if names.windows(2).any(|w| w[0] == w[1]) {
+            bail!("two templates have the same name");
+        }
+        std::fs::create_dir_all(creds::config_dir())?;
+        let tmp = decision_path().with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, decision_path())?;
+        Ok(())
+    }
+
+    pub fn defaults() -> DecisionTemplates {
+        let t = |name: &str, part: &str, body: &str| DecisionTemplate { name: name.into(), part: part.into(), body: body.into() };
+        DecisionTemplates {
+            list: vec![
+                t(
+                    "Summary of the reviews",
+                    "report",
+                    "Reviews received: %reviewcount (recommendations: %recommendations).\n\nThe reviewers find that …\n\nThe main points to address are:\n1. …\n2. …\n\nFor these reasons, my decision is: %decision.",
+                ),
+                t(
+                    "Decision letter",
+                    "letter",
+                    "Dear %correspondingauthor,\n\nYour paper %paperid, “%title”, submitted to %journal, has now been reviewed. The reviews are enclosed.\n\nDecision: %decision.\n\n…\n\nSincerely,\n%signature",
+                ),
+            ],
         }
     }
 }

@@ -15,6 +15,7 @@ mod recommend;
 mod scheduler;
 mod templates;
 mod notes;
+mod memos;
 mod letters;
 mod activity;
 mod calendar;

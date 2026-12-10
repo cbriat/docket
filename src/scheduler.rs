@@ -511,6 +511,7 @@ mod tests {
             overdue: false,
             recommendation: String::new(),
             from_submission: String::new(),
+            sent: Vec::new(),
         }
     }
 

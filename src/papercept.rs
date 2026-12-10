@@ -33,6 +33,8 @@ static ROLE_CMD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Access_\d+_\d+
 static PAGE_OF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Page (\d+) of (\d+)").unwrap());
 static NAME_PIN_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(.*?)\s*\((\d+)\)[^\p{L}\p{N}()]*$").unwrap());
 static DATE_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Z][a-z]+ \d{1,2}, \d{4}").unwrap());
+static LOG_CONFIRM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Review confirmation request for review (\d+) sent to ").unwrap());
+static LOG_MESSAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^Sent message with subject '(.*)' to reviewer .* of Review (\d+) at ").unwrap());
 static ID_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(ID ([^)]+)\)").unwrap());
 
 /// The start of a site. Debug builds can be pointed at a local test server
@@ -463,6 +465,149 @@ impl Session {
         Ok(parse_reviews(self.current()?, &paper.id, &paper.title, &paper.reviews_cmd))
     }
 
+    /// The paper's reviews with what its log records as sent to each reviewer.
+    /// The log is read only when a review is open; without it (not readable)
+    /// the reviews are still returned.
+    pub fn load_reviews_logged(&mut self, paper: &Paper) -> Result<Vec<Review>> {
+        let mut rs = self.load_reviews(paper)?;
+        if !rs.iter().any(|r| r.is_open()) {
+            return Ok(rs);
+        }
+        match self.load_log(paper) {
+            Ok(mut sent) => {
+                for r in &mut rs {
+                    r.sent = sent.remove(&r.review_id).unwrap_or_default();
+                }
+            }
+            Err(e) if e.downcast_ref::<SessionExpired>().is_some() => return Err(e),
+            Err(_) => {}
+        }
+        Ok(rs)
+    }
+
+    /// The paper's Log page (Submissions menu → Log), read from its reviews page.
+    fn load_log(&mut self, paper: &Paper) -> Result<std::collections::HashMap<String, Vec<Sent>>> {
+        self.cmd("Log")?;
+        let p = self.current()?;
+        if !p.form().is_some_and(|f| f.action.ends_with("/log.pl")) || !p.hidden("Submission_ID").is_some_and(|s| same_id(&s, &paper.id)) {
+            bail!("opened '{}' instead of the log of {}", p.title, paper.id);
+        }
+        Ok(parse_log(p))
+    }
+
+    /// The paper's Publication Decision page (Submissions menu → Decision).
+    fn open_decision(&mut self, paper: &Paper) -> Result<()> {
+        self.goto_reviews(&paper.id, &paper.reviews_cmd)?;
+        self.cmd("ManageDecision")?;
+        let p = self.current()?;
+        if !p.form().is_some_and(|f| f.action.ends_with("/decision.pl")) || !p.hidden("Submission_ID").is_some_and(|s| same_id(&s, &paper.id)) {
+            bail!("opened '{}' instead of the decision page of {}", p.title, paper.id);
+        }
+        Ok(())
+    }
+
+    pub fn load_decision(&mut self, paper: &Paper) -> Result<DecisionPage> {
+        self.open_decision(paper)?;
+        Ok(parse_decision(self.current()?))
+    }
+
+    /// The text of one of the site's form letters, as "load" puts it in the
+    /// cover message.
+    pub fn load_form_letter(&mut self, paper: &Paper, letter: &str) -> Result<String> {
+        self.open_decision(paper)?;
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        let mut form = page.form().context("the decision page has no form")?.clone();
+        if !form.select("FormLetter", letter) {
+            bail!("PaperPlaza offers no form letter '{letter}' for this paper");
+        }
+        let next = self.http.submit(page, &form, Some("LoadFormLetter"))?;
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        let cover = next.form().and_then(|f| f.value("Cover_message").map(str::to_string)).context("PaperPlaza did not answer with the decision page")?;
+        self.page = Some(next);
+        Ok(cover)
+    }
+
+    /// Save a draft decision on the paper's decision page, as its "Save as
+    /// draft" links do (with `notify`: "Save … and send an e-mail notification"
+    /// to the handlers ticked). Never executes the decision. Before a new
+    /// draft the site's own version check runs; its question comes back as
+    /// `Confirm` unless `confirmed`. The page is read again to check the draft.
+    pub fn save_decision(&mut self, paper: &Paper, d: &DecisionDraft, confirmed: bool) -> Result<DecisionSave> {
+        if self.viewer() {
+            return Err(crate::http::ViewerMode("Save the decision draft".into()).into());
+        }
+        self.open_decision(paper)?;
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        let before = parse_decision(page);
+        let mut form = page.form().context("the decision page has no form")?.clone();
+        if !form.select("Publication_decision", &d.decision) {
+            bail!("PaperPlaza does not offer the decision '{}' for this paper", d.decision);
+        }
+        if let Some(r) = &d.report {
+            if !form.set("DecisionReport", r) {
+                bail!("this decision page has no formal report");
+            }
+        }
+        form.set("Cover_message", &d.cover);
+        form.set("Note", &d.note);
+        for q in &before.questions {
+            form.set_checked(&format!("FollowupValue{}", q.index), d.yes.contains(&q.index));
+        }
+        for h in &before.handlers {
+            form.set_checked(&format!("MailTo{}", h.pin), d.mail_to.contains(&h.pin));
+        }
+        let (cmd, number) = if d.notify {
+            if !before.handlers.iter().any(|h| d.mail_to.contains(&h.pin)) {
+                bail!("choose at least one person to notify");
+            }
+            let n = before.notify_draft.context("the page offers no “Save … and send an e-mail notification”")?;
+            (format!("SaveAndSendAs{n}"), n)
+        } else if d.overwrite && before.current > 0 {
+            (format!("SaveAsDraft{}", before.current), before.current)
+        } else {
+            let n = before.new_draft.context("the page offers no new draft")?;
+            (format!("SaveAsDraft{n}"), n)
+        };
+        if !page.has_command(&cmd) {
+            bail!("'{cmd}' is not on the decision page");
+        }
+        // The site asks PaperPlaza first when its link says so (confirmversion).
+        if let Some((url, body)) = version_check(page, &cmd) {
+            let referer = page.url.clone();
+            let answer = self.http.post_ajax(&url, body, "text/plain;charset=UTF-8", &referer)?;
+            let answer = answer.trim().to_string();
+            if answer.starts_with("Error") {
+                bail!("PaperPlaza: {answer}");
+            }
+            if answer != "None found" && !confirmed {
+                return Ok(DecisionSave::Confirm(answer));
+            }
+        }
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        let next = self.http.submit(page, &form, Some(&cmd))?;
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        self.page = Some(next);
+        // Check on the page read again.
+        self.open_decision(paper)?;
+        let after = parse_decision(self.current()?);
+        if after.current != number || after.decision != d.decision {
+            bail!(
+                "PaperPlaza did not confirm the draft: the page now says “{}” with the decision “{}”. Check the decision page on PaperPlaza.",
+                after.status,
+                after.decision
+            );
+        }
+        let who: Vec<String> = before.handlers.iter().filter(|h| d.notify && d.mail_to.contains(&h.pin)).map(|h| h.label.clone()).collect();
+        let done = if who.is_empty() { format!("Saved as draft {number}.") } else { format!("Saved as draft {number}; PaperPlaza e-mailed {}.", who.join("; ")) };
+        Ok(DecisionSave::Saved(done, after))
+    }
+
     fn fresh_review(&mut self, r: &Review) -> Result<Review> {
         self.goto_reviews(&r.paper_id, &r.reviews_cmd)?;
         parse_reviews(self.current()?, &r.paper_id, &r.paper_title, &r.reviews_cmd)
@@ -478,6 +623,7 @@ impl Session {
         self.open_request_review(paper)?;
         let doc = self.current()?.doc();
         let mut info = paper_info_in(&doc);
+        info.past = past_reviewers_in(&doc);
         let mut cands = candidates_in(&doc);
         drop(doc);
         info.abstract_text = abstract_text;
@@ -1330,6 +1476,7 @@ pub fn parse_reviews(page: &Page, paper_id: &str, paper_title: &str, reviews_cmd
             overdue: false,
             recommendation: text(rec),
             from_submission: from_submission.clone(),
+            sent: Vec::new(),
         };
         r.overdue = r.is_open() && r.due.is_some_and(|d| d < today);
         out.push(r);
@@ -1441,6 +1588,44 @@ fn paper_info_in(doc: &scraper::Html) -> PaperInfo {
 /// The "Select Names from your Reviewers List" table of requestreview.pl.
 pub fn parse_candidates(page: &Page) -> Vec<Candidate> {
     candidates_in(&page.doc())
+}
+
+/// "Current and Past Reviewers" on Request a Review. A reviewer who can be
+/// asked again has an `Include<PIN>` box there, like the Reviewers list below.
+pub fn past_reviewers_in(doc: &scraper::Html) -> Vec<PastReviewer> {
+    let Some(t) = find_table(doc, &["Reviewer number", "Review ID", "Review status"]) else { return Vec::new() };
+    let reviewer_col = t.headers.iter().position(|h| h.eq_ignore_ascii_case("Reviewer"));
+    let (ver, rid, st, rec) = (t.col("version"), t.col("Review ID"), t.col("Review status"), t.col("recommendation"));
+    let mut out = Vec::new();
+    let mut from_submission = String::new();
+    for row in &t.rows {
+        if let Some(c) = PREVIOUS_SUBMISSION.captures(&element_text(row)) {
+            from_submission = c[1].to_string();
+            continue;
+        }
+        let cs = cells(row);
+        let text = |i: Option<usize>| i.and_then(|i| cs.get(i)).map(element_text).unwrap_or_default();
+        let (name, pin) = split_name_pin(&text(reviewer_col));
+        let review_id = text(rid);
+        if pin.is_empty() || review_id.is_empty() {
+            continue;
+        }
+        let include = format!("Include{pin}");
+        let available = row.select(&sel("input[type=checkbox]")).any(|i| i.value().attr("name") == Some(include.as_str()) && i.value().attr("disabled").is_none());
+        let status_raw = text(st);
+        out.push(PastReviewer {
+            pin,
+            name,
+            from_submission: from_submission.clone(),
+            version: text(ver),
+            review_id,
+            state: parse_status(&status_raw).state,
+            status_raw,
+            recommendation: text(rec),
+            available,
+        });
+    }
+    out
 }
 
 fn candidates_in(doc: &scraper::Html) -> Vec<Candidate> {
@@ -1616,6 +1801,135 @@ pub fn prepare_send_form(page: &Page, paper_id: &str, pins: &[String], opts: &In
         bail!("the page has no cover message; nothing was sent");
     }
     Ok(form)
+}
+
+/// Confirmation requests and messages to reviewers on a paper's Log page, by
+/// review, oldest first. The timestamp cell's `value` (yyyymmddhhmmss) is
+/// read: the site leaves the shown text empty when a row repeats the time.
+pub fn parse_log(page: &Page) -> std::collections::HashMap<String, Vec<Sent>> {
+    let doc = page.doc();
+    let rows: Vec<ElementRef> = doc.select(&sel("tr")).collect();
+    let mut out: std::collections::HashMap<String, Vec<Sent>> = std::collections::HashMap::new();
+    let Some(head) = rows.iter().map(tds).find(|cs| cs.iter().any(|c| element_text(c).trim() == "Timestamp")) else { return out };
+    let names: Vec<String> = head.iter().map(|c| element_text(c).trim().to_string()).collect();
+    let (Some(time), Some(action)) = (names.iter().position(|x| x == "Timestamp"), names.iter().position(|x| x == "Action")) else { return out };
+    for tr in &rows {
+        let cs = tds(tr);
+        let (Some(t), Some(a)) = (cs.get(time), cs.get(action)) else { continue };
+        let date = t
+            .value()
+            .attr("value")
+            .and_then(|v| NaiveDate::parse_from_str(v.get(..8)?, "%Y%m%d").ok())
+            .or_else(|| DATE_IN.find(&element_text(t)).and_then(|m| parse_date(m.as_str())));
+        let Some(date) = date else { continue };
+        let text = cell_text(a);
+        let (id, kind, subject) = if let Some(c) = LOG_CONFIRM.captures(&text) {
+            (c[1].to_string(), "confirm", String::new())
+        } else if let Some(c) = LOG_MESSAGE.captures(&text) {
+            (c[2].to_string(), "message", c[1].to_string())
+        } else {
+            continue;
+        };
+        out.entry(id).or_default().push(Sent { date, kind, subject });
+    }
+    for v in out.values_mut() {
+        v.sort_by_key(|s| s.date);
+    }
+    out
+}
+
+/// What saving a draft decision gave.
+#[derive(Debug)]
+pub enum DecisionSave {
+    /// What was done, and the decision page read again.
+    Saved(String, DecisionPage),
+    /// PaperPlaza's question before a new draft (its version check).
+    Confirm(String),
+}
+
+/// The site's version check for the link calling `cmd`, if it has one:
+/// `confirmversion('N')` posts to decision_aja.pl (see the page's
+/// confirmTheVersion) and goes on only on "None found".
+fn version_check(page: &Page, cmd: &str) -> Option<(String, String)> {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"confirmTheVersion\('([^']+)','([^']*)','([^']*)','[^']*','([^']*)',version\)").unwrap());
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"confirmversion\('([^']*)'\)").unwrap());
+    let doc = page.doc();
+    let onclick = doc
+        .select(&sel("[onclick]"))
+        .filter_map(|e| e.value().attr("onclick"))
+        .find(|js| js.contains(&format!("command('{cmd}')")))?
+        .to_string();
+    let version = VERSION.captures(&onclick)?[1].to_string();
+    let c = CALL.captures(&page.html)?;
+    let body = format!("Token={}&ThePIN={}&Submission_ID={}&checkVersion={version}", &c[2], &c[3], &c[4]);
+    Some((https(&c[1]), body))
+}
+
+#[cfg(test)]
+pub fn version_check_pub(page: &Page, cmd: &str) -> Option<(String, String)> {
+    version_check(page, cmd)
+}
+
+/// A paper's Publication Decision page.
+pub fn parse_decision(page: &Page) -> DecisionPage {
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Publication Decision\s+\W?\s*(Draft (\d+)\. Saved by .*?Time|No draft decision found)").unwrap());
+    static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(SaveAsDraft|SaveAndSendAs)(\d+)$").unwrap());
+    static HANDLER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"name="MailTo(\d+)"[^>]*>\s*([^<]*?),?\s*<"#).unwrap());
+    static DRAFT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Draft (\d+)$").unwrap());
+    let mut d = DecisionPage::default();
+    let text = page.text().split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(c) = STATUS.captures(&text) {
+        d.status = c[1].to_string();
+        d.current = c.get(2).and_then(|n| n.as_str().parse().ok()).unwrap_or(0);
+    }
+    static STARRED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([^\[\];*]+?)\*\s*\[").unwrap());
+    if let Some(c) = text.find("Authors").and_then(|i| STARRED.captures(&text[i + 7..])) {
+        d.corresponding = c[1].trim().to_string();
+    }
+    let Some(form) = page.form() else { return d };
+    d.has_report = form.get("DecisionReport").is_some();
+    d.report_required = form.get("ReportMandatory").is_some();
+    d.report = form.value("DecisionReport").unwrap_or_default().to_string();
+    let options = |name: &str| form.get(name).map(|c| c.options.iter().map(|o| o.value.clone()).filter(|v| !v.trim().is_empty()).collect::<Vec<_>>()).unwrap_or_default();
+    d.decisions = options("Publication_decision");
+    d.decision = form.get("Publication_decision").and_then(|c| c.options.iter().find(|o| o.selected)).map(|o| o.value.clone()).unwrap_or_default();
+    d.letters = options("FormLetter");
+    d.cover = form.value("Cover_message").unwrap_or_default().to_string();
+    d.note = form.value("Note").unwrap_or_default().to_string();
+    for i in 1..5 {
+        let (Some(name), Some(c)) = (form.value(&format!("FollowupName{i}")), form.get(&format!("FollowupValue{i}"))) else { continue };
+        if c.kind == crate::page::Kind::Checkbox {
+            d.questions.push(DecisionQuestion { index: i, text: name.to_string(), checked: c.checked });
+        }
+    }
+    for c in HANDLER.captures_iter(&page.html) {
+        let pin = c[1].to_string();
+        let checked = form.get(&format!("MailTo{pin}")).is_some_and(|x| x.checked);
+        let label = scraper::Html::parse_fragment(&c[2]).root_element().text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+        d.handlers.push(DecisionHandler { pin, label: label.trim_end_matches(',').to_string(), checked });
+    }
+    for (_, cmd) in page.commands() {
+        if let Some(c) = NUM.captures(&cmd) {
+            let n: u32 = c[2].parse().unwrap_or(0);
+            if &c[1] == "SaveAndSendAs" {
+                d.notify_draft = Some(n);
+            } else if n != d.current {
+                d.new_draft = Some(d.new_draft.map_or(n, |m: u32| m.max(n)));
+            }
+        }
+    }
+    let doc = page.doc();
+    let rows: Vec<ElementRef> = doc.select(&sel("tr")).collect();
+    for (i, tr) in rows.iter().enumerate() {
+        let cs = tds(tr);
+        if cs.len() != 4 {
+            continue;
+        }
+        let Some(n) = DRAFT.captures(element_text(&cs[0]).trim()).and_then(|c| c[1].parse().ok()) else { continue };
+        let note = rows.get(i + 1).and_then(|r| r.select(&sel("pre")).next()).map(|p| p.text().collect::<String>().replace('\u{a0}', " ").trim().to_string()).unwrap_or_default();
+        d.drafts.push(DecisionDraftEntry { number: n, decision: cell_text(&cs[1]), by: cell_text(&cs[2]), when: cell_text(&cs[3]), note });
+    }
+    d
 }
 
 /// The cells of a row as written (a cell spanning columns counts once).

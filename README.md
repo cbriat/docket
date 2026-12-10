@@ -25,6 +25,10 @@ your own account, on the same pages you use in the browser.
 - **Invite** reviewers right away, or set up **automatic invitations** that
   invite the next name whenever someone declines or does not answer, until
   enough reviewers have accepted.
+- **Decision drafts**: the reviews of the current version side by side, a
+  suggested decision and PaperPlaza letter, your own report and letter
+  templates, saved as a draft on PaperPlaza and, if you wish, e-mailed to the
+  senior editor. Docket never executes a decision.
 - **Site notes**: PaperPlaza's own thank-you notes, confirmation requests
   and overdue reminders, sent automatically or after your approval.
 - **Calendar** (⇧⌘K): review and decision deadlines next to your own
@@ -150,7 +154,13 @@ Filter by status (for example *Requested, confirmed or received*, which
 leaves out canceled and declined requests, or *Queued, requested, confirmed
 or received*, which also shows the names waiting in automatic invitations),
 search by reviewer, paper or
-title, and tick reviews to act on them. The search and filter bar and the
+title, and tick reviews to act on them (once a message, reminder, thanks,
+extension or cancellation has gone through, those reviews are unticked; the
+ones that failed stay ticked). Next to each status date, *reminded* (or
+*reminded 2×*) counts PaperPlaza's reminder marks and the confirmation
+requests in the paper's log, *1 message* the messages the log records (point at
+them for the dates and subjects), and *thanked* repeats PaperPlaza's mark. The
+log is read for papers with an open review. The search and filter bar and the
 column titles stay at the top while you scroll. Every paper stays listed whatever the
 status filter (it says when the filter hides its reviews); a search shows only
 the papers that match. The − / + button at the left of a paper hides or shows its reviews
@@ -161,8 +171,19 @@ Right-click a paper for: the manuscript (PDF), its details and abstract, the
 submitted reviews, *Find reviewers and invite…*, *Message the senior
 editor…*, selecting its reviews, and reminding, messaging or extending its
 open reviews. Right-click a review for: a reminder, the review and its
-attachments, its details, and message, extend or cancel (applied to the whole
-selection if the row is part of it).
+attachments, its details, the reviewer's details, and message, extend or
+cancel (applied to the whole selection if the row is part of it). *Reviewer
+details…* (also on queued names) shows the reviewer's entry in the PIN
+database: title, name, PIN, affiliation, e-mail addresses, keywords, whether
+they are on your Reviewers list, their reviews in the table, the automatic
+invitations that list them and your memos about them.
+
+*Add a memo…* (right-click a review or a queued name) keeps a note for yourself
+about that reviewer on that paper, e.g. "said they will submit by Friday". It
+shows in gray at the top of the row's right-click menu, a ✎ after the name
+shows there is one (point at it to read it), and the search box finds memo
+text. *Edit the memo…* changes or removes it. Memos stay on this computer
+(and in a settings export); they are never sent to PaperPlaza.
 
 *Refresh* under a paper's title (or right-click → *Refresh this paper*) reads
 only that paper's reviewers again from PaperPlaza, without reloading the whole
@@ -232,6 +253,13 @@ Canceled and received reviews are skipped.
 
 *Find reviewers and invite…* on a paper opens a window with:
 
+- **Reviewers of earlier versions** (revised or resubmitted papers): the
+  reviewers PaperPlaza lists under *Current and Past Reviewers*, with what they
+  did on each earlier version (those who sent a review first). *Add* puts one in
+  the invitation order, *Add the N who sent a review* adds them all; they are
+  invited from that list, so they need not be on your Reviewers list. Under the
+  title of a revised paper whose earlier reviews came in and that has no
+  reviewer yet, the link reads *Re-invite earlier reviewers or find others…*.
 - **Recommended reviewers**: every name in your Reviewers list gets a score
   from 0 to 100, computed on your computer (nothing is sent anywhere). 70%
   comes from the paper's keywords they share (rare keywords count more) and
@@ -290,6 +318,41 @@ Each change sends a macOS notification. *Run Automatic Invitations Now…*
 (Invitations menu or the menu-bar icon) checks every active schedule, shows
 who would be invited, and sends only after you confirm. The
 Invitations menu also pauses or resumes all schedules.
+
+### Decisions
+
+*Decisions* (above the table) lists your papers with the reviews of their
+current version and the decision due date, those ready for a decision first:
+at least as many reviews received as needed (the automatic invitations'
+*Reviewers needed*, else Settings → Invitations), or every request answered
+with at least one review. Their row also says *Ready for a decision*.
+
+*Prepare the decision…* (that list, the paper's link or right-click) opens
+PaperPlaza's decision page of the paper in a Docket window:
+
+- The current draft, and every earlier draft with its confidential note (for
+  example the senior editor's comments).
+- The reviews of this version with their recommendations; *Read them* opens
+  the submitted reviews.
+- A suggested decision: the middle value of the recommendations (2N, 3N and
+  1N give 2N), for the type of paper, among the decisions PaperPlaza offers.
+  For a paper without a draft it is preselected and its PaperPlaza letter
+  (e.g. *AE Decision Letter 2N*, or the one *for TNs* or *for FPs*) is loaded.
+- The decision, the formal report for the authors (when the senior editor's
+  page asks for one), the cover message, PaperPlaza's yes/no questions (such as
+  a prize) and the confidential note.
+- *Load a PaperPlaza letter…* fills the cover message as PaperPlaza's *load*
+  does; *Your template…* and *Insert your template…* fill in one of your
+  decision templates (*Edit templates…*: placeholders such as
+  `%correspondingauthor`, `%recommendations`, `%decision`, `%signature`).
+
+*Save as draft N* saves the draft (overwriting the current one, or as a new
+draft); *Save as draft N and notify…* saves it and has PaperPlaza e-mail the
+people ticked, as its *Save … and send an e-mail notification* does. Before a
+new draft, PaperPlaza's own check runs; its question, if any, is shown to you.
+Docket reads the page again to check the draft was saved. It never executes the
+decision (*Execute the decision and notify the authors* stays on PaperPlaza).
+Closing the window with changes not saved asks first.
 
 ### Site notes: thanks, confirmation requests, reminders
 
@@ -451,8 +514,8 @@ window cannot be closed (nor Docket quit) until it is finished.
 
 File → *Export Settings…* saves one file in Downloads with your logins and
 PINs for each site, journal and role choices, message templates and
-signature, automatic invitations, preferences, and site notes (with what
-was already sent). Passwords are not included: they stay
+signature, decision templates, automatic invitations, preferences, site
+notes (with what was already sent) and your memos on reviews. Passwords are not included: they stay
 in the Keychain, and you type each once on the new computer. Keep the file
 private.
 
@@ -482,7 +545,9 @@ automation on one of them (Settings → Automation), or both will send.
 |---|---|
 | Logins, PINs, journal and role choices, window positions | `~/Library/Application Support/Docket/config.json` |
 | Message templates and signature | `~/Library/Application Support/Docket/templates.json` |
+| Decision templates | `~/Library/Application Support/Docket/decision_templates.json` |
 | Automatic invitations | `~/Library/Application Support/Docket/schedules.json` |
+| Your memos on reviews | `~/Library/Application Support/Docket/memos.json` |
 | Site notes: settings, what was sent, notes waiting for approval | `~/Library/Application Support/Docket/notes.json` |
 | Activity log (what Docket sent by itself) | `~/Library/Application Support/Docket/activity.json` |
 | Open at login | `~/Library/LaunchAgents/local.docket.Docket.login.plist` |

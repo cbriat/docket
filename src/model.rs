@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 #[derive(Clone, Debug, Serialize)]
@@ -94,6 +94,25 @@ pub struct PaperInfo {
     pub authors: Vec<Author>,
     /// Empty until the submission details page has been captured.
     pub abstract_text: String,
+    /// Reviewers of earlier versions and of a previous submission.
+    pub past: Vec<PastReviewer>,
+}
+
+/// A reviewer of an earlier version or of a previous submission, as
+/// "Current and Past Reviewers" on Request a Review lists them.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PastReviewer {
+    pub pin: String,
+    pub name: String,
+    /// The previous submission's number; empty for the paper's own versions.
+    pub from_submission: String,
+    pub version: String,
+    pub review_id: String,
+    pub status_raw: String,
+    pub state: String,
+    pub recommendation: String,
+    /// The page offers a box to put them in the Request List (no box: not available).
+    pub available: bool,
 }
 
 /// Dates of a review shown on its Review Details page.
@@ -289,6 +308,19 @@ pub struct Review {
     /// Empty for the paper's own reviews; the earlier submission's number
     /// (e.g. "25-5678") for the reviews listed under "Previous Submission".
     pub from_submission: String,
+    /// What the paper's log records as sent to the reviewer about this
+    /// review, oldest first (read only for papers with an open review).
+    pub sent: Vec<Sent>,
+}
+
+/// A confirmation request or a message to a reviewer, from the paper's log.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Sent {
+    pub date: NaiveDate,
+    /// "confirm" (the site's confirmation request) or "message" (Contact the reviewer).
+    pub kind: &'static str,
+    /// The message's subject (empty for confirmation requests).
+    pub subject: String,
 }
 
 /// "Name (PIN)", possibly followed by marks the site adds (e.g. "§").
@@ -403,4 +435,81 @@ mod tests {
         let groups: Vec<&str> = ["Prof.", "Dr.", "DR", "Dr..", "Mr.", "Herr.", "Ms.", "Miss", "Mrs.", "Dipl.", ""].iter().map(|t| title_group(t)).collect();
         assert_eq!(groups, ["prof", "dr", "dr", "dr", "mr", "mr", "ms", "ms", "mrs", "other", "none"]);
     }
+}
+
+/// A paper's Publication Decision page (Submissions menu → Decision).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DecisionPage {
+    /// What the page says of the current draft, e.g. "Draft 3. Saved by …" or
+    /// "No draft decision found".
+    pub status: String,
+    /// The current draft's number (0: none).
+    pub current: u32,
+    /// The page has a formal report for the authors, and requires it.
+    pub has_report: bool,
+    pub report_required: bool,
+    pub report: String,
+    /// The decisions offered, as the site writes them ("Reject [4]", …).
+    pub decisions: Vec<String>,
+    pub decision: String,
+    /// The site's form letters for the cover message.
+    pub letters: Vec<String>,
+    pub cover: String,
+    pub note: String,
+    pub questions: Vec<DecisionQuestion>,
+    /// Who "Save … and send an e-mail notification" can notify.
+    pub handlers: Vec<DecisionHandler>,
+    /// Earlier drafts and their confidential notes ("Proposed Decisions").
+    pub drafts: Vec<DecisionDraftEntry>,
+    /// The corresponding author as the page's header marks them ("Doe, Jane*").
+    pub corresponding: String,
+    /// Number a new draft gets, and the draft "Save and send" writes.
+    pub new_draft: Option<u32>,
+    pub notify_draft: Option<u32>,
+}
+
+/// A yes/no question of the page, e.g. "Should this paper be considered for a prize?".
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DecisionQuestion {
+    pub index: u32,
+    pub text: String,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DecisionHandler {
+    pub pin: String,
+    /// "Doe, Jane, Senior Editor".
+    pub label: String,
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DecisionDraftEntry {
+    pub number: u32,
+    pub decision: String,
+    pub by: String,
+    pub when: String,
+    pub note: String,
+}
+
+/// A draft decision to save (see Session::save_decision).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DecisionDraft {
+    pub decision: String,
+    pub report: Option<String>,
+    pub cover: String,
+    #[serde(default)]
+    pub note: String,
+    /// Indexes of the questions answered yes.
+    #[serde(default)]
+    pub yes: Vec<u32>,
+    /// PINs to notify (with `notify`).
+    #[serde(default)]
+    pub mail_to: Vec<String>,
+    #[serde(default)]
+    pub notify: bool,
+    /// Overwrite the current draft instead of saving a new one.
+    #[serde(default)]
+    pub overwrite: bool,
 }

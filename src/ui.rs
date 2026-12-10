@@ -102,6 +102,8 @@ struct App {
     /// Ranked reviewer candidates per paper id (the Reviewers list plus PIN
     /// database hits), kept so searches do not reload the 30 MB page.
     cands: HashMap<String, (PaperInfo, Vec<Candidate>)>,
+    /// Reviewers looked up by PIN in the PIN database (right-click → Reviewer details).
+    people: HashMap<String, Candidate>,
     /// Review Details dates already read, for the date placeholders.
     dates: HashMap<String, ReviewDates>,
     /// The reviewer workspace rows last loaded.
@@ -176,6 +178,7 @@ impl App {
             store: Store::load(),
             last_check: None,
             cands: HashMap::new(),
+            people: HashMap::new(),
             dates: HashMap::new(),
             assignments: Vec::new(),
             files: Vec::new(),
@@ -258,7 +261,7 @@ impl App {
     fn refresh_paper(&mut self, id: &str) -> Result<()> {
         let paper = self.paper(id)?;
         let session = self.session.as_mut().context("not logged in")?;
-        let fresh = session.with_relogin(|s| s.load_reviews(&paper))?;
+        let fresh = session.with_relogin(|s| s.load_reviews_logged(&paper))?;
         self.reviews.retain(|r| r.paper_id != paper.id);
         self.reviews.extend(fresh);
         self.reviews_rev += 1;
@@ -442,6 +445,7 @@ impl App {
                 self.unthanked = None;
                 self.last_count = None;
                 self.cands.clear();
+                self.people.clear();
                 self.dates.clear();
                 let mut st = self.state();
                 if let (Some(w), Some(o)) = (warning, st.as_object_mut()) {
@@ -506,7 +510,7 @@ impl App {
                     let papers = session.with_relogin(|s| s.load_papers(include_all))?;
                     let mut reviews = Vec::new();
                     for p in &papers {
-                        match session.with_relogin(|s| s.load_reviews(p)) {
+                        match session.with_relogin(|s| s.load_reviews_logged(p)) {
                             Ok(rs) => reviews.extend(rs),
                             Err(e) => warnings.push(format!("{}: could not read the reviews ({e:#})", p.number)),
                         }
@@ -609,6 +613,49 @@ impl App {
                 t.save()?;
                 Ok(json!({"signature": t.signature, "list": t.list}))
             }
+            // Private memos on the reviews of the open journal.
+            "memos" => Ok(json!({"memos": crate::memos::Memos::load().of(&self.memo_place()?)})),
+            "memo_save" => {
+                let place = self.memo_place()?;
+                let mut m = crate::memos::Memos::load();
+                m.set(&place, &s("paper_id"), &s("pin"), &s("text"), &chrono::Local::now().format("%Y-%m-%d").to_string())?;
+                m.save()?;
+                Ok(json!({"memos": m.of(&place)}))
+            }
+            "decision_templates" => {
+                let placeholders: Vec<Value> = templates::DECISION_PLACEHOLDERS.iter().map(|(p, d)| json!({"name": p, "about": d})).collect();
+                Ok(json!({"list": templates::DecisionTemplates::load().list, "defaults": templates::DecisionTemplates::defaults().list, "placeholders": placeholders,
+                          "signature": Templates::load().signature}))
+            }
+            "decision_templates_save" => {
+                let t: templates::DecisionTemplates = serde_json::from_value(json!({"list": input.get("list").cloned().unwrap_or(json!([]))}))?;
+                t.save()?;
+                Ok(json!({"list": t.list}))
+            }
+            // The paper's decision page; drafts only (executing stays on PaperPlaza).
+            "decision" => {
+                let paper = self.paper(&s("paper_id"))?;
+                let session = self.session.as_mut().context("not logged in")?;
+                let d = session.with_relogin(|x| x.load_decision(&paper))?;
+                Ok(json!({"page": d}))
+            }
+            "decision_letter" => {
+                let paper = self.paper(&s("paper_id"))?;
+                let letter = s("letter");
+                let session = self.session.as_mut().context("not logged in")?;
+                let cover = session.with_relogin(|x| x.load_form_letter(&paper, &letter))?;
+                Ok(json!({"cover": cover}))
+            }
+            "decision_save" => {
+                let paper = self.paper(&s("paper_id"))?;
+                let draft: crate::model::DecisionDraft = serde_json::from_value(input.get("draft").cloned().context("no draft given")?)?;
+                let confirmed = input.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
+                let session = self.session.as_mut().context("not logged in")?;
+                match session.with_relogin(|x| x.save_decision(&paper, &draft, confirmed))? {
+                    crate::papercept::DecisionSave::Confirm(q) => Ok(json!({"confirm": q})),
+                    crate::papercept::DecisionSave::Saved(m, page) => Ok(json!({"saved": m, "page": page})),
+                }
+            }
             "fold" => {
                 let ids: Vec<String> = input.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(String::from)).collect()).unwrap_or_default();
                 let mut cfg = creds::load_config();
@@ -652,6 +699,26 @@ impl App {
                 let matching = if words.is_empty() && min_pin.is_none() && titles.is_empty() { all.len() } else { all.iter().filter(hit).count() };
                 Ok(json!({"paper": info, "candidates": shown, "total": all.len(), "matching": matching,
                           "in_list": all.iter().filter(|c| c.in_list).count()}))
+            }
+            // One reviewer's entry: from a Reviewers list already read for a
+            // paper, else from a PIN search of the PIN database.
+            "reviewer_info" => {
+                let pin = s("pin");
+                if pin.is_empty() || !pin.chars().all(|c| c.is_ascii_digit()) {
+                    bail!("no PIN given");
+                }
+                let known = self.people.get(&pin).or_else(|| self.cands.values().flat_map(|(_, all)| all).find(|c| c.pin == pin)).cloned();
+                let person = match known {
+                    Some(c) => c,
+                    None => {
+                        let session = self.session.as_mut().context("not logged in")?;
+                        let (found, _) = session.with_relogin(|x| x.search_pins("PIN", &pin, 1))?;
+                        let c = found.into_iter().find(|c| c.pin == pin).with_context(|| format!("PIN {pin} was not found in the PIN database"))?;
+                        self.people.insert(pin.clone(), c.clone());
+                        c
+                    }
+                };
+                Ok(json!({"person": person}))
             }
             "pin_search" => {
                 let paper = self.paper(&s("paper_id"))?;
@@ -1029,6 +1096,7 @@ impl App {
                 self.reviews.clear();
                 self.plans.clear();
                 self.cands.clear();
+                self.people.clear();
                 self.store = Store::load();
                 let mut st = self.state();
                 st["backup"] = json!(backup);
@@ -1095,6 +1163,13 @@ impl App {
 
     fn session_mut(&mut self) -> Result<&mut Session> {
         self.session.as_mut().context("not logged in")
+    }
+
+    /// The open journal, for the memos: "site|journal".
+    fn memo_place(&self) -> Result<String> {
+        let s = self.session.as_ref().context("not logged in")?;
+        let j = s.journal.as_ref().context("no journal is open")?;
+        Ok(format!("{}|{}", s.site(), j.code))
     }
 
     /// Where the collapsed papers of the open journal are remembered.
@@ -1266,7 +1341,7 @@ impl App {
         // Refresh the papers that were touched so the table shows the server's state.
         for pid in touched {
             if let Some(p) = self.papers.iter().find(|p| p.id == pid).cloned() {
-                if let Ok(fresh) = session.with_relogin(|s| s.load_reviews(&p)) {
+                if let Ok(fresh) = session.with_relogin(|s| s.load_reviews_logged(&p)) {
                     self.reviews.retain(|r| r.paper_id != pid);
                     self.reviews.extend(fresh);
                 }

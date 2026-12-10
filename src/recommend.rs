@@ -169,6 +169,7 @@ mod tests {
             keywords: vec!["Sampled-data control".into(), "LMIs".into(), "Linear systems".into()],
             authors: vec![Author { name: "Rossi, Mario".into(), affiliation: "Università di Esempio".into(), pin: "12345".into() }],
             abstract_text: String::new(),
+            past: Vec::new(),
         };
         let mut cs = vec![
             cand("1", "ETH Zurich", "Linear systems", &["Linear systems"]),
