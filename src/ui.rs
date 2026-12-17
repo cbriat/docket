@@ -4,7 +4,7 @@
 
 use crate::creds;
 use crate::http::Download;
-use crate::model::{Assignment, Candidate, InviteOptions, Paper, PaperInfo, Review, ReviewDates, RoleKind};
+use crate::model::{ArchiveItem, Assignment, Candidate, InviteOptions, Paper, PaperInfo, Review, ReviewDates, RoleKind};
 use crate::papercept::{ContactOptions, EXTENSIONS, SITES, Session, extension_steps, same_id};
 use crate::scheduler::{self, State, Store};
 use crate::templates::{self, Templates};
@@ -104,6 +104,8 @@ struct App {
     cands: HashMap<String, (PaperInfo, Vec<Candidate>)>,
     /// Reviewers looked up by PIN in the PIN database (right-click → Reviewer details).
     people: HashMap<String, Candidate>,
+    /// Archives already read (paper id → items), for the history window.
+    archives: HashMap<String, Vec<ArchiveItem>>,
     /// Review Details dates already read, for the date placeholders.
     dates: HashMap<String, ReviewDates>,
     /// The reviewer workspace rows last loaded.
@@ -125,6 +127,12 @@ struct App {
     /// The last list read from PaperPlaza, which a second tab shows without
     /// reading it again: (include_all, reviewer, when, warnings).
     loaded: Option<(bool, bool, chrono::DateTime<chrono::Local>, Vec<String>)>,
+    /// When the open journal's reviews were last read again for the alerts.
+    last_watch: Option<Instant>,
+    /// The reviewer list last read covers every journal ("All journals").
+    everywhere: bool,
+    /// Logins on the other sites (IFAC, …), for the all-sites reviewer list.
+    others: HashMap<String, Session>,
 }
 
 /// When an open Docket page last said it was there (it does so every minute).
@@ -179,6 +187,7 @@ impl App {
             last_check: None,
             cands: HashMap::new(),
             people: HashMap::new(),
+            archives: HashMap::new(),
             dates: HashMap::new(),
             assignments: Vec::new(),
             files: Vec::new(),
@@ -188,6 +197,9 @@ impl App {
             last_count: None,
             entered: None,
             loaded: None,
+            last_watch: None,
+            everywhere: false,
+            others: HashMap::new(),
         }
     }
 
@@ -199,10 +211,18 @@ impl App {
         if self.entered.is_some_and(|t| t.elapsed() < Duration::from_secs(120)) {
             return;
         }
-        let auto = creds::load_config().automation;
+        let cfg = creds::load_config();
+        let auto = cfg.automation;
         // The thank-you notes to send, for the menus (only read, so at any hour).
         if self.last_count.is_some_and(|t| t.elapsed() >= auto.every()) {
             self.count_unthanked();
+        }
+        // The reviews read again for the notifications and the calendar file (only read, so at any hour).
+        let n = &cfg.notify;
+        let wanted = (cfg!(target_os = "macos") && (n.received || n.overdue || n.ready || n.mine)) || cfg.calendar_file;
+        if wanted && self.last_watch.is_none_or(|t| t.elapsed() >= auto.every()) {
+            self.last_watch = Some(Instant::now());
+            let _ = self.watch();
         }
         let due = self.last_check.is_none_or(|t| t.elapsed() >= auto.every());
         if !due || auto.may_send(chrono::Local::now().naive_local()).is_err() {
@@ -265,7 +285,179 @@ impl App {
         self.reviews.retain(|r| r.paper_id != paper.id);
         self.reviews.extend(fresh);
         self.reviews_rev += 1;
+        self.after_read();
         Ok(())
+    }
+
+    /// The login a reviewer row belongs to: this site's, or another site's.
+    fn session_for(&mut self, site: &str) -> Result<&mut Session> {
+        let main = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
+        if site.is_empty() || site == main {
+            return self.session.as_mut().context("not logged in");
+        }
+        self.others.get_mut(site).with_context(|| format!("not logged in to {site}; reload the list"))
+    }
+
+    /// Your review requests: in the open journal, or (`everywhere`) in every
+    /// journal and conference of this site and of the other sites where you
+    /// logged in before and saved the password (each logged in by itself).
+    fn read_mine(&mut self, include_all: bool, everywhere: bool, warnings: &mut Vec<String>) -> Result<Vec<Assignment>> {
+        let session = self.session.as_mut().context("not logged in")?;
+        let main = session.site().to_string();
+        let viewer = session.viewer();
+        let mut out = read_assignments(session, include_all, everywhere, warnings)?;
+        for a in out.iter_mut() {
+            a.site = main.clone();
+        }
+        if !everywhere {
+            return Ok(out);
+        }
+        let logins = creds::load_config().logins;
+        for (site, login) in logins.iter().filter(|(s, l)| **s != main && !l.is_empty() && SITES.iter().any(|(h, _)| h == *s)) {
+            let name = SITES.iter().find(|(h, _)| h == site).map_or(site.as_str(), |(_, n)| n);
+            if !self.others.contains_key(site) {
+                let Some(pw) = saved_password(site, login) else {
+                    warnings.push(format!("{name}: no password saved for {login}, so its reviews are not listed (log in there once with “Remember the password”)"));
+                    continue;
+                };
+                let mut s = Session::new(self.trace.clone(), viewer)?.for_site(site)?;
+                if let Err(e) = s.login(login, &pw) {
+                    warnings.push(format!("{name}: could not log in ({e:#})"));
+                    continue;
+                }
+                self.others.insert(site.clone(), s);
+            }
+            let s = self.others.get_mut(site).context("no login")?;
+            match s.with_relogin(|x| x.load_assignments_everywhere(include_all)) {
+                Ok((list, problems)) => {
+                    let names: HashMap<String, String> = s.journals.iter().map(|j| (j.code.clone(), j.name.trim().to_string())).collect();
+                    warnings.extend(problems.into_iter().map(|p| format!("{name}: {p}")));
+                    out.extend(list.into_iter().map(|mut a| {
+                        a.site = site.clone();
+                        if a.venue.is_empty() {
+                            a.venue = names.get(&a.journal).cloned().unwrap_or_else(|| a.journal.to_uppercase());
+                        }
+                        a
+                    }));
+                }
+                Err(e) => warnings.push(format!("{name}: {e:#}")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read the open journal's list again (editor role), for the alerts: the
+    /// workspace, then the reviews of the papers that are new, changed, or
+    /// have an open review. The table updates within a minute.
+    fn watch(&mut self) -> Result<()> {
+        let session = self.session.as_mut().context("not logged in")?;
+        if session.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer) {
+            let include_all = self.loaded.as_ref().is_some_and(|l| l.0 && l.1);
+            let mut warnings = Vec::new();
+            self.assignments = self.read_mine(include_all, self.everywhere, &mut warnings)?;
+            self.reviews_rev += 1;
+            self.loaded = Some((include_all, true, chrono::Local::now(), warnings));
+            self.after_read();
+            return Ok(());
+        }
+        if !session.role.as_ref().is_some_and(|r| r.kind == RoleKind::Editor) {
+            return Ok(());
+        }
+        let include_all = self.loaded.as_ref().is_some_and(|l| l.0 && !l.1);
+        let papers = session.with_relogin(|s| s.load_papers(include_all))?;
+        let mut reviews = Vec::new();
+        for p in &papers {
+            let old: Vec<Review> = self.reviews.iter().filter(|r| r.paper_id == p.id).cloned().collect();
+            let same = self.papers.iter().any(|q| q.id == p.id && q.number == p.number && q.status == p.status && q.next_due == p.next_due && q.latest_decision == p.latest_decision);
+            if same && !old.iter().any(Review::is_open) {
+                reviews.extend(old);
+                continue;
+            }
+            match session.with_relogin(|s| s.load_reviews_logged(p)) {
+                Ok(rs) => reviews.extend(rs),
+                Err(_) => reviews.extend(old),
+            }
+        }
+        self.papers = papers;
+        self.reviews = reviews;
+        self.reviews_rev += 1;
+        let warnings = self.loaded.take().map(|l| l.3).unwrap_or_default();
+        self.loaded = Some((include_all, false, chrono::Local::now(), warnings));
+        self.after_read();
+        Ok(())
+    }
+
+    /// After a list is read: remember the reviews (track records), tell what
+    /// changed (notifications), and keep the deadlines for the calendar file.
+    fn after_read(&mut self) {
+        let Some(s) = self.session.as_ref() else { return };
+        let (Some(j), Some(role)) = (s.journal.as_ref(), s.role.as_ref()) else { return };
+        let journal = if j.name.trim().is_empty() { j.code.clone() } else { j.name.trim().to_string() };
+        let site = s.site().to_string();
+        let today = chrono::Local::now().date_naive();
+        let reviewer = role.kind == RoleKind::Reviewer;
+        let deadlines = if reviewer {
+            let mut names: HashMap<String, String> = s.journals.iter().map(|j| (j.code.clone(), j.name.trim().to_string())).collect();
+            for a in self.assignments.iter().filter(|a| !a.venue.is_empty()) {
+                names.insert(a.journal.clone(), a.venue.clone());
+            }
+            let mut a = crate::alerts::Alerts::load();
+            for x in a.check_mine(&site, &self.assignments, &names, today) {
+                scheduler::notify(scheduler::Notice::Mine, &x.subtitle, &x.text);
+            }
+            let _ = a.save();
+            // Kept per site and journal, so the one-journal and all-journals lists agree.
+            let mut d = crate::ics::Deadlines::load();
+            let at = |a: &Assignment| if a.site.is_empty() { site.clone() } else { a.site.clone() };
+            let mut places: Vec<(String, String)> = vec![(site.clone(), j.code.clone())];
+            if self.everywhere {
+                // Every journal of the sites read: those with no request of yours drop out.
+                let mut read: Vec<String> = vec![site.clone()];
+                for a in &self.assignments {
+                    if !read.contains(&at(a)) {
+                        read.push(at(a));
+                    }
+                }
+                d.places.retain(|k, _| !(k.ends_with("|reviewer") && read.iter().any(|s| k.starts_with(&format!("{s}|")))));
+                for a in &self.assignments {
+                    let p = (at(a), a.journal.clone());
+                    if !places.contains(&p) {
+                        places.push(p);
+                    }
+                }
+            }
+            for (st, code) in places {
+                let mine: Vec<Assignment> = self.assignments.iter().filter(|a| at(a) == st && a.journal.eq_ignore_ascii_case(&code)).cloned().collect();
+                let name = mine.iter().find(|a| !a.venue.is_empty()).map(|a| a.venue.clone()).or_else(|| names.get(&code).cloned()).unwrap_or_else(|| code.clone());
+                d.places.insert(format!("{st}|{code}|reviewer"), crate::ics::reviewer(&st, &mine, &name));
+            }
+            let _ = d.save();
+            if creds::load_config().calendar_file {
+                let _ = d.write();
+            }
+            return;
+        } else {
+            let mut h = crate::history::History::load();
+            let arrived = h.observe(&site, &journal, &self.reviews, today);
+            let _ = h.save();
+            let mut a = crate::alerts::Alerts::load();
+            for x in a.check(&site, &journal, &self.papers, &self.reviews, &arrived, today) {
+                let kind = match x.kind {
+                    crate::alerts::Kind::Received => scheduler::Notice::Received,
+                    crate::alerts::Kind::Overdue => scheduler::Notice::Overdue,
+                    crate::alerts::Kind::Ready => scheduler::Notice::Ready,
+                };
+                scheduler::notify(kind, &x.subtitle, &x.text);
+            }
+            let _ = a.save();
+            crate::ics::editor(&site, &journal, &self.papers, &self.reviews)
+        };
+        let mut d = crate::ics::Deadlines::load();
+        d.places.insert(format!("{site}|{journal}|{}", if reviewer { "reviewer" } else { "editor" }), deadlines);
+        let _ = d.save();
+        if creds::load_config().calendar_file {
+            let _ = d.write();
+        }
     }
 
     /// Check the site notes (sending those approved, with `approved`), then
@@ -438,6 +630,9 @@ impl App {
                     }
                 }
                 self.session = Some(session);
+                for (_, mut o) in self.others.drain() {
+                    o.logout();
+                }
                 self.papers.clear();
                 self.loaded = None;
                 self.reviews.clear();
@@ -446,6 +641,7 @@ impl App {
                 self.last_count = None;
                 self.cands.clear();
                 self.people.clear();
+                self.archives.clear();
                 self.dates.clear();
                 let mut st = self.state();
                 if let (Some(w), Some(o)) = (warning, st.as_object_mut()) {
@@ -487,7 +683,8 @@ impl App {
                 // A second tab: the list already read, without asking PaperPlaza again.
                 if input.get("cached").and_then(Value::as_bool).unwrap_or(false) {
                     return Ok(match &self.loaded {
-                        Some((all, rev, at, warnings)) if *all == include_all && *rev == reviewer => {
+                        Some((all, rev, at, warnings)) if *all == include_all && *rev == reviewer
+                            && (!reviewer || input.get("all_journals").and_then(Value::as_bool).unwrap_or(false) == self.everywhere) => {
                             let as_of = if at.date_naive() == chrono::Local::now().date_naive() { at.format("%H:%M") } else { at.format("%-d %b %H:%M") };
                             let mut v = self.listing(reviewer, warnings);
                             v["cached"] = json!(true);
@@ -498,15 +695,17 @@ impl App {
                     });
                 }
                 self.dates.clear();
-                let session = self.session.as_mut().context("not logged in")?;
                 let mut warnings = Vec::new();
                 if reviewer {
-                    let assignments = session.with_relogin(|s| s.load_assignments(include_all))?;
+                    let everywhere = input.get("all_journals").and_then(Value::as_bool).unwrap_or(false);
+                    let assignments = self.read_mine(include_all, everywhere, &mut warnings)?;
+                    self.everywhere = everywhere;
                     self.unthanked = None;
                     self.papers.clear();
                     self.reviews.clear();
                     self.assignments = assignments;
                 } else {
+                    let session = self.session.as_mut().context("not logged in")?;
                     let papers = session.with_relogin(|s| s.load_papers(include_all))?;
                     let mut reviews = Vec::new();
                     for p in &papers {
@@ -521,6 +720,8 @@ impl App {
                     self.count_unthanked();
                 }
                 self.entered = None;
+                self.last_watch = Some(Instant::now());
+                self.after_read();
                 let v = self.listing(reviewer, &warnings);
                 self.loaded = Some((include_all, reviewer, chrono::Local::now(), warnings));
                 Ok(v)
@@ -539,8 +740,9 @@ impl App {
             }
             "inspect" => {
                 let id = s("review_id");
-                let session = self.session.as_mut().context("not logged in")?;
-                Ok(json!({"inspection": session.with_relogin(|x| x.inspect_reviews(&id))?}))
+                let (journal, site) = find_assignment(&self.assignments, &id, &s("journal"), &s("site")).map(|a| (a.journal, a.site)).unwrap_or_default();
+                let session = self.session_for(&site)?;
+                Ok(json!({"inspection": in_reviewer_journal(session, &journal, |x| x.inspect_reviews(&id))?}))
             }
             "fill" => {
                 let id = s("review_id");
@@ -573,9 +775,20 @@ impl App {
                         (session.with_relogin(|x| x.review_attachment(&r, &cmd))?, format!("{} review {}", r.paper_id, r.review_id))
                     }
                     "submission" => {
-                        let id = s("review_id");
-                        let a = self.assignments.iter().find(|a| a.review_id == id).cloned().with_context(|| format!("unknown review {id}; reload the list"))?;
-                        (session.with_relogin(|x| x.submission_file(&a.details_cmd, &cmd))?, format!("{} {}", a.number, s("label")))
+                        let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                        let session = self.session_for(&a.site)?;
+                        (in_reviewer_journal(session, &a.journal, |x| x.submission_file(&a.details_cmd, &cmd))?, format!("{} {}", a.number, s("label")))
+                    }
+                    "invitation" => {
+                        let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                        let session = self.session_for(&a.site)?;
+                        (in_reviewer_journal(session, &a.journal, |x| x.invitation_manuscript(&a.review_id))?, format!("{} manuscript", a.number))
+                    }
+                    "paper" => {
+                        // A file of a submission's Files page (listed, or opened with "Go to").
+                        let id = s("paper_id");
+                        let listed = self.papers.iter().find(|p| same_id(&p.id, &id)).cloned();
+                        (session.with_relogin(|x| x.paper_file(&id, listed.as_ref(), &cmd))?, format!("{id} {}", s("label")))
                     }
                     other => bail!("unknown kind of file '{other}'"),
                 };
@@ -583,14 +796,79 @@ impl App {
                 let f = &self.files[id];
                 Ok(json!({"id": id, "name": f.name, "path": f.path, "url": format!("/file/{id}?t={}", self.token)}))
             }
+            // The files of every version of a submission (Submissions menu → Files).
+            "paper_files" => {
+                let id = s("paper_id");
+                if id.is_empty() {
+                    bail!("no paper given");
+                }
+                let listed = self.papers.iter().find(|p| same_id(&p.id, &id)).cloned();
+                let session = self.session.as_mut().context("not logged in")?;
+                Ok(json!({"files": session.with_relogin(|x| x.paper_files(&id, listed.as_ref()))?}))
+            }
             "submission_files" => {
-                let id = s("review_id");
-                let a = self.assignments.iter().find(|a| a.review_id == id).cloned().with_context(|| format!("unknown review {id}; reload the list"))?;
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
                 if a.details_cmd.is_empty() {
                     bail!("the workspace shows no link to the files of {}", a.number);
                 }
+                let session = self.session_for(&a.site)?;
+                Ok(json!({"files": in_reviewer_journal(session, &a.journal, |x| x.submission_files(&a.details_cmd))?}))
+            }
+            // Reviewer: an invitation to accept or decline, and the answer.
+            "invitation" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let session = self.session_for(&a.site)?;
+                Ok(json!({"invitation": in_reviewer_journal(session, &a.journal, |x| x.invitation(&a.review_id))?}))
+            }
+            "invitation_answer" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let accept = input.get("accept").and_then(Value::as_bool).context("accept or decline?")?;
+                let note = s("note");
+                let session = self.session_for(&a.site)?;
+                in_reviewer_journal(session, &a.journal, |x| x.answer_invitation(&a.review_id, accept, &note))?;
+                Ok(json!({"ok": true}))
+            }
+            // Reviewer: the review form, and saving or submitting it.
+            "review_form" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let session = self.session_for(&a.site)?;
+                Ok(json!({"form": in_reviewer_journal(session, &a.journal, |x| x.review_form(&a.review_id))?}))
+            }
+            "review_save" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let values: std::collections::BTreeMap<String, String> = serde_json::from_value(input.get("values").cloned().unwrap_or(json!({})))?;
+                let submit = input.get("submit").and_then(Value::as_bool).unwrap_or(false);
+                let copy_me = input.get("copy_me").and_then(Value::as_bool).unwrap_or(false);
+                let attachment = match (s("attachment_name"), s("attachment_b64")) {
+                    (n, b) if !n.is_empty() && !b.is_empty() => {
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(b.as_bytes()).context("the attachment could not be read")?;
+                        if bytes.len() > MAX_ATTACHMENT {
+                            bail!("the attachment is larger than 5 MB");
+                        }
+                        Some((n, bytes))
+                    }
+                    _ => None,
+                };
                 let session = self.session.as_mut().context("not logged in")?;
-                Ok(json!({"files": session.with_relogin(|x| x.submission_files(&a.details_cmd))?}))
+                in_reviewer_journal(session, &a.journal, |x| x.save_review(&a.review_id, &values, attachment.as_ref().map(|(n, b)| (n.as_str(), b.as_slice())), copy_me, submit))?;
+                Ok(json!({"ok": true}))
+            }
+            // A paper you review or reviewed: your requests for it (all its
+            // versions) and what "Inspect the reviews" shows of the versions you reviewed.
+            "my_history" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let session = self.session_for(&a.site)?;
+                let (mine, inspection) = in_reviewer_journal(session, &a.journal, |x| {
+                    let all = x.load_assignments(true)?;
+                    let mut mine: Vec<Assignment> = all.into_iter().filter(|b| same_id(&b.submission_id, &a.submission_id) || b.review_id == a.review_id).collect();
+                    mine.sort_by_key(|b| std::cmp::Reverse(b.version.parse::<u32>().unwrap_or(0)));
+                    let inspection = match mine.iter().find(|b| b.can_inspect) {
+                        Some(b) => Some(x.inspect_reviews(&b.review_id)?),
+                        None => None,
+                    };
+                    Ok((mine, inspection))
+                })?;
+                Ok(json!({"mine": mine, "inspection": inspection}))
             }
             "reveal" => {
                 let i = input.get("id").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
@@ -638,6 +916,50 @@ impl App {
                 let session = self.session.as_mut().context("not logged in")?;
                 let d = session.with_relogin(|x| x.load_decision(&paper))?;
                 Ok(json!({"page": d}))
+            }
+            // The paper's history: its Archive (decisions, drafts with the
+            // notes exchanged with the senior editor, e-mails, messages), and
+            // that of the earlier submissions its reviews come from.
+            "archive" => {
+                let paper = self.paper(&s("paper_id"))?;
+                let fresh = input.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                // Earlier submissions: from the paper's details ("Previous
+                // submission ID", followed back), and those its reviews come from.
+                let mut ids = vec![paper.id.clone()];
+                let add = |ids: &mut Vec<String>, id: &str| {
+                    if !id.is_empty() && !ids.iter().any(|i| same_id(i, id)) {
+                        ids.push(id.to_string());
+                    }
+                };
+                let session = self.session.as_mut().context("not logged in")?;
+                match session.with_relogin(|x| x.previous_submissions(&paper)) {
+                    Ok(prev) => prev.iter().for_each(|id| add(&mut ids, id)),
+                    Err(e) if e.downcast_ref::<crate::papercept::SessionExpired>().is_some() => return Err(e),
+                    Err(_) => {}
+                }
+                for r in self.reviews.iter().filter(|r| same_id(&r.paper_id, &paper.id)) {
+                    add(&mut ids, &r.from_submission);
+                }
+                let mut sections = Vec::new();
+                for id in ids {
+                    let listed = self.paper(&id).ok();
+                    let key = listed.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| id.clone());
+                    if fresh || !self.archives.contains_key(&key) {
+                        let session = self.session.as_mut().context("not logged in")?;
+                        match session.with_relogin(|x| x.load_archive(&key, listed.as_ref())) {
+                            Ok(items) => {
+                                self.archives.insert(key.clone(), items);
+                            }
+                            Err(e) if !same_id(&id, &paper.id) => {
+                                sections.push(json!({"paper_id": id, "items": [], "error": e.to_string()}));
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    sections.push(json!({"paper_id": key, "number": listed.as_ref().map(|p| p.number.clone()).unwrap_or_else(|| key.clone()), "items": self.archives[&key]}));
+                }
+                Ok(json!({"sections": sections}))
             }
             "decision_letter" => {
                 let paper = self.paper(&s("paper_id"))?;
@@ -697,8 +1019,11 @@ impl App {
                 let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(150) as usize;
                 let shown: Vec<&Candidate> = all.iter().filter(hit).take(limit).collect();
                 let matching = if words.is_empty() && min_pin.is_none() && titles.is_empty() { all.len() } else { all.iter().filter(hit).count() };
+                let site = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
+                let pins: Vec<&str> = shown.iter().map(|c| c.pin.as_str()).collect();
+                let track: HashMap<String, String> = crate::history::History::load().records(&site, &pins).into_iter().map(|(k, r)| (k, r.summary)).collect();
                 Ok(json!({"paper": info, "candidates": shown, "total": all.len(), "matching": matching,
-                          "in_list": all.iter().filter(|c| c.in_list).count()}))
+                          "in_list": all.iter().filter(|c| c.in_list).count(), "track": track}))
             }
             // One reviewer's entry: from a Reviewers list already read for a
             // paper, else from a PIN search of the PIN database.
@@ -718,7 +1043,14 @@ impl App {
                         c
                     }
                 };
-                Ok(json!({"person": person}))
+                let site = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
+                let track = crate::history::History::load().record(&site, &pin);
+                Ok(json!({"person": person, "track": track}))
+            }
+            // What Docket has seen of a reviewer's requests (history.rs).
+            "track" => {
+                let site = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
+                Ok(json!({"track": crate::history::History::load().record(&site, &s("pin"))}))
             }
             "pin_search" => {
                 let paper = self.paper(&s("paper_id"))?;
@@ -861,6 +1193,22 @@ impl App {
                 Ok(json!({"message": sent}))
             }
             "settings" => Ok(self.settings()),
+            // The deadlines as a calendar file in ~/Downloads: written now,
+            // and (with "auto") again whenever a list is read.
+            "calendar_file" => {
+                let mut cfg = creds::load_config();
+                if let Some(on) = input.get("auto").and_then(Value::as_bool) {
+                    cfg.calendar_file = on;
+                    creds::save_config(&cfg)?;
+                }
+                if input.get("reveal").and_then(Value::as_bool).unwrap_or(false) {
+                    return reveal(&crate::ics::file_path(), "finder");
+                }
+                let d = crate::ics::Deadlines::load();
+                let path = if input.get("write").and_then(Value::as_bool).unwrap_or(false) { Some(d.write()?) } else { None };
+                Ok(json!({"auto": cfg.calendar_file, "count": d.all().len(), "places": d.places.len(),
+                          "path": path.map(|p| p.display().to_string()), "name": crate::ics::FILE_NAME}))
+            }
             "settings_save" => {
                 // Only the keys given are changed.
                 let mut cfg = creds::load_config();
@@ -1097,6 +1445,7 @@ impl App {
                 self.plans.clear();
                 self.cands.clear();
                 self.people.clear();
+                self.archives.clear();
                 self.store = Store::load();
                 let mut st = self.state();
                 st["backup"] = json!(backup);
@@ -1132,6 +1481,9 @@ impl App {
             "logout" => {
                 if let Some(mut s) = self.session.take() {
                     s.logout();
+                }
+                for (_, mut o) in self.others.drain() {
+                    o.logout();
                 }
                 self.papers.clear();
                 self.loaded = None;
@@ -1301,6 +1653,13 @@ impl App {
         if templates::needs_details(&format!("{subject} {message}")) && !self.dates.contains_key(&r.review_id) {
             let session = self.session.as_mut().context("not logged in")?;
             let d = session.with_relogin(|x| x.review_dates(r)).context("could not read the review dates")?;
+            if let Some(j) = session.journal.as_ref() {
+                let mut h = crate::history::History::load();
+                let journal = if j.name.trim().is_empty() { j.code.as_str() } else { j.name.trim() };
+                if h.add_dates(session.site(), journal, &r.review_id, &d) {
+                    let _ = h.save();
+                }
+            }
             self.dates.insert(r.review_id.clone(), d);
         }
         let journal = self.session.as_ref().and_then(|x| x.journal.as_ref()).map(|j| j.name.clone()).unwrap_or_default();
@@ -1347,10 +1706,55 @@ impl App {
                 }
             }
         }
+        self.after_read();
         Ok(json!({"results": results, "reviews": self.reviews}))
     }
 }
 
+
+/// The password saved for a login on another site (tests: the replay's).
+fn saved_password(site: &str, login: &str) -> Option<String> {
+    if cfg!(test) {
+        return std::env::var("DOCKET_TEST_OTHER_PASSWORD").ok();
+    }
+    creds::get_password(&creds::account(site, login))
+}
+
+/// The reviewer list: the open journal's, or every journal's (then back to the open one).
+fn read_assignments(session: &mut Session, include_all: bool, everywhere: bool, warnings: &mut Vec<String>) -> Result<Vec<Assignment>> {
+    if !everywhere {
+        return session.with_relogin(|s| s.load_assignments(include_all));
+    }
+    let (j, r) = (session.journal.clone(), session.role.clone());
+    let got = session.with_relogin(|s| s.load_assignments_everywhere(include_all));
+    session.with_relogin(|s| s.restore(j.clone(), r.clone()))?;
+    let (list, problems) = got?;
+    warnings.extend(problems);
+    Ok(list)
+}
+
+/// A row of the reviewer list, by review ID and (when several journals are shown) journal code.
+fn find_assignment(list: &[Assignment], id: &str, journal: &str, site: &str) -> Result<Assignment> {
+    list.iter()
+        .find(|a| a.review_id == id && (journal.is_empty() || a.journal.eq_ignore_ascii_case(journal)) && (site.is_empty() || a.site == site))
+        .cloned()
+        .with_context(|| format!("unknown review {id}; reload the list"))
+}
+
+/// Run a reviewer action in the Reviewer's workspace of journal `code` (a row
+/// of "All journals"), then return to the journal and role open before.
+fn in_reviewer_journal<T>(session: &mut Session, code: &str, mut op: impl FnMut(&mut Session) -> Result<T>) -> Result<T> {
+    if code.is_empty() || session.journal.as_ref().is_some_and(|j| j.code.eq_ignore_ascii_case(code)) {
+        return session.with_relogin(op);
+    }
+    let (j, r) = (session.journal.clone(), session.role.clone());
+    let out = session.with_relogin(|s| {
+        s.enter_reviewer(code)?;
+        op(s)
+    });
+    let _ = session.with_relogin(|s| s.restore(j.clone(), r.clone()));
+    out
+}
 
 /// Open a file in Preview, show it in the Finder, or copy it to ~/Downloads.
 pub fn reveal(path: &std::path::Path, how: &str) -> Result<Value> {
@@ -1453,6 +1857,40 @@ mod tests {
         assert_eq!(mine["mode"], "reviewer");
         assert_eq!(mine["assignments"].as_array().unwrap().len(), xn("reviewer.items"));
         assert!(app.api("plan", json!({"action": "cancel", "review_ids": [x("reviewer.canceled.id")]})).is_err(), "no actions on own reviews");
+        // Every journal of the Access page (the replay answers each with the same workspace), then back to this one.
+        let every = app.api("load", json!({"include_all": true, "all_journals": true})).unwrap();
+        let list = every["assignments"].as_array().unwrap();
+        assert_eq!(list.len(), xn("reviewer.items") * 2 + xn("conferences.rows"), "TAC, L-CSS and a conference: {}", every["warnings"]);
+        assert!(list.iter().any(|a| a["venue"] == x("conferences.first_name").as_str() && a["journal"] == format!("conf:{}", x("conferences.conf_id")).as_str()));
+        // Journals without a reviewer workspace are skipped quietly; the second conference was not saved.
+        let warnings = every["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, "tac", "back in the journal open before");
+        let other = every["assignments"].as_array().unwrap().iter().find(|a| a["journal"] != "tac").unwrap().clone();
+        let inspectable = every["assignments"].as_array().unwrap().iter().find(|a| a["journal"] == other["journal"] && a["can_inspect"] == true).unwrap().clone();
+        let h = app.api("my_history", json!({"review_id": inspectable["review_id"], "journal": inspectable["journal"]})).unwrap();
+        assert!(!h["mine"].as_array().unwrap().is_empty() && h["inspection"].is_object(), "{h}");
+        assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, "tac", "back after an action in another journal");
+        assert!(app.api("my_history", json!({"review_id": other["review_id"], "journal": "nosuch"})).is_err());
+        // Another site where a login and password are saved (the replay answers it with the same pages).
+        let mut conf = creds::load_config();
+        conf.logins.insert("ifac-sms.org".into(), "someone@example.org".into());
+        creds::save_config(&conf).unwrap();
+        unsafe { std::env::set_var("DOCKET_TEST_OTHER_PASSWORD", "x") };
+        let both = app.api("load", json!({"include_all": true, "all_journals": true})).unwrap();
+        let rows = both["assignments"].as_array().unwrap();
+        let ifac: Vec<&Value> = rows.iter().filter(|a| a["site"] == "ifac-sms.org").collect();
+        assert_eq!(ifac.len() * 2, rows.len(), "the other site's rows are added: {}", both["warnings"]);
+        assert!(ifac.iter().all(|a| !a["venue"].as_str().unwrap().is_empty()), "named after their journal");
+        assert!(rows.iter().filter(|a| a["site"] != "ifac-sms.org").all(|a| a["site"] == app.session.as_ref().unwrap().site()));
+        let theirs = ifac.iter().find(|a| a["can_inspect"] == true).unwrap();
+        let h = app.api("my_history", json!({"review_id": theirs["review_id"], "journal": theirs["journal"], "site": "ifac-sms.org"})).unwrap();
+        assert!(h["inspection"].is_object());
+        assert!(app.others.contains_key("ifac-sms.org"));
+        assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, "tac", "this site's session is untouched");
+        conf.logins.remove("ifac-sms.org");
+        creds::save_config(&conf).unwrap();
+        app.others.clear();
 
         // Switching back to the editor role from the reviewer workspace.
         app.api("role", json!({"command": "Access_597_4"})).unwrap();
@@ -1468,6 +1906,24 @@ mod tests {
         let offer = app.api("site_offer", json!({"kind": "review"})).unwrap();
         assert_eq!(offer["rows"].as_array().unwrap().len() as u64, counts[1]);
 
+        // What was read is remembered for the track records and the calendar file.
+        let site = app.session.as_ref().unwrap().site().to_string();
+        let h = crate::history::History::load();
+        assert_eq!(h.reviews.len(), xn("ui.reviews"));
+        let first = &loaded["reviews"][0];
+        let rec = h.record(&site, first["pin"].as_str().unwrap());
+        assert!(rec.requests >= 1 && !rec.summary.is_empty(), "{rec:?}");
+        let cal = app.api("calendar_file", json!({"write": true})).unwrap();
+        assert_eq!(cal["places"], 7, "the reviewer lists of TAC, L-CSS and the conference on both sites, and the editor list: {cal}");
+        let text = std::fs::read_to_string(cal["path"].as_str().unwrap()).unwrap();
+        assert_eq!(text.matches("BEGIN:VEVENT").count() as u64, cal["count"].as_u64().unwrap());
+        assert!(cal["count"].as_u64().unwrap() > 0 && text.contains("decision due"), "{cal}");
+        // The background read for the alerts keeps the list as it was (nothing changed on the site).
+        let rev = app.reviews_rev;
+        app.watch().unwrap();
+        assert_eq!((app.papers.len(), app.reviews.len(), app.reviews_rev), (xn("papers"), xn("ui.reviews"), rev + 1));
+        assert!(crate::alerts::Alerts::load().started);
+
         // Refreshing one paper re-reads only its reviews and keeps the others.
         let of = |j: &Value, pid: &str| j["reviews"].as_array().unwrap().iter().filter(|r| r["paper_id"] == pid).count();
         let before = seen.lock().unwrap().len();
@@ -1475,8 +1931,8 @@ mod tests {
         assert_eq!(fresh["reviews"].as_array().unwrap().len(), xn("ui.reviews"));
         assert_eq!(of(&fresh, &x("paper.id")), of(&loaded, &x("paper.id")));
         assert!(of(&fresh, &x("paper.id")) > 0);
-        assert_eq!(fresh["reviews_rev"], 1);
-        assert_eq!(app.api("automation_status", json!({})).unwrap()["reviews_rev"], 1);
+        assert_eq!(fresh["reviews_rev"], 2, "after the background read above");
+        assert_eq!(app.api("automation_status", json!({})).unwrap()["reviews_rev"], 2);
         assert!(seen.lock().unwrap().len() > before, "read from the site");
         assert!(app.api("refresh_paper", json!({"paper_id": "no-such-paper"})).is_err());
 

@@ -14,8 +14,16 @@ const MIN_GAP: Duration = Duration::from_millis(400);
 /// Commands that only open or page through pages. In viewer mode no other
 /// command is sent.
 static VIEW_COMMANDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(Login|Logout|Access|Access_\d+_\d+|AccessReviewerspace|Workspace|Reviewers|Refresh|Reminders|SendThankYouNotesAll|SendRemindersAll|RequestConfirmationsAll|Next|Previous|First|Last|GoPage\d*|Reviews\d*|Details\d*|Inspect\d*|RequestReview|Search|ManageDecision|Log|SubmissionDetails\d*|CancelDetails|Download\w*)$").unwrap()
+    Regex::new(r"^(Login|Logout|Access|Access_\d+_\d+|AccessReviewerspace|Workspace|Reviewers|Refresh|Reminders|SendThankYouNotesAll|SendRemindersAll|RequestConfirmationsAll|Next|Previous|First|Last|GoPage\d*|Reviews\d*|Details\d*|Inspect\d*|RequestReview|Search|ManageDecision|Log|Archive|Files|GoTo|SubmissionDetails\d*|CancelDetails|Download\w*|LoginAs_Reviewer_\d+)$").unwrap()
 });
+
+static ARCHIVE_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Archive|Open\d+)$").unwrap());
+
+/// On the Reviewer's workspace: opening a review form or an invitation is only reading.
+static MY_REVIEW_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Review|Confirm)\d+$").unwrap());
+
+/// The Files page is a multipart form (it also uploads files): only its downloads.
+static FILES_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Files|Download\w+)$").unwrap());
 
 static FILENAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"filename\*?=(?:UTF-8'')?"?([^";]+)"?"#).unwrap());
 
@@ -43,6 +51,14 @@ impl std::fmt::Display for ViewerMode {
 }
 impl std::error::Error for ViewerMode {}
 
+/// Tests talk only to the local replay server, never to a real site.
+fn local_only(url: &str) -> Result<()> {
+    if cfg!(test) && !url.starts_with("http://127.0.0.1:") {
+        anyhow::bail!("a test tried to contact {url}: tests only use the local replay");
+    }
+    Ok(())
+}
+
 /// Whether viewer mode lets this submission through.
 pub fn viewer_allows(form: &Form, cmd: Option<&str>) -> bool {
     match cmd {
@@ -50,7 +66,10 @@ pub fn viewer_allows(form: &Form, cmd: Option<&str>) -> bool {
         Some("Next") if form.action.ends_with("/requestreview.pl") => false,
         // A search is only reading, except on pages that save something.
         Some("Search") => !form.multipart && form.action.ends_with("/pins.pl"),
-        Some(c) => VIEW_COMMANDS.is_match(c) && !form.multipart,
+        // The Archive page is a multipart form: only opening it and its items.
+        Some(c) => (VIEW_COMMANDS.is_match(c) && !form.multipart) || (form.action.ends_with("/archive.pl") && ARCHIVE_VIEW.is_match(c))
+            || (form.action.ends_with("/files.pl") && FILES_VIEW.is_match(c))
+            || (form.action.ends_with("/reviewerspace.pl") && !form.multipart && MY_REVIEW_VIEW.is_match(c)),
         // Plain submits are only the "Show all" checkboxes of the two workspaces.
         None => !form.multipart && (form.action.ends_with("/workspace.pl") || form.action.ends_with("/reviewerspace.pl")),
     }
@@ -91,6 +110,7 @@ impl Http {
     }
 
     pub fn get(&mut self, url: &str, referer: Option<&str>) -> Result<Page> {
+        local_only(url)?;
         self.pace();
         let mut rq = self.client.get(url);
         if let Some(r) = referer {
@@ -150,6 +170,7 @@ impl Http {
     }
 
     fn send_raw(&mut self, page: &Page, form: &Form, entries: Vec<Entry>, label: &str) -> Result<Response> {
+        local_only(&form.action)?;
         self.pace();
         let enc = page_encoding(&page.html);
         let origin = origin_of(&form.action);

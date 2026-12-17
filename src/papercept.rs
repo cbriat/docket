@@ -4,7 +4,8 @@
 
 use crate::http::{Download, Fetched, Http};
 use crate::model::*;
-use crate::page::{Page, cells, commands_in, element_text, find_table, sel};
+use crate::page::{Page, cells, commands_in, element_text, find_table, norm, sel, visible_text};
+use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::NaiveDate;
 use regex::Regex;
@@ -102,6 +103,10 @@ pub struct Session {
     login_id: String,
     password: String,
     pub journals: Vec<Journal>,
+    /// Conferences where you review (Access page, "Enter" next to "Reviewer of submission …").
+    pub conferences: Vec<Conference>,
+    /// The site's Access page as last shown after logging in (its "Enter" commands).
+    access: Option<Page>,
     pub journal: Option<Journal>,
     pub roles: Vec<Role>,
     pub role: Option<Role>,
@@ -118,6 +123,8 @@ impl Session {
             login_id: String::new(),
             password: String::new(),
             journals: Vec::new(),
+            conferences: Vec::new(),
+            access: None,
             journal: None,
             roles: Vec::new(),
             role: None,
@@ -212,6 +219,8 @@ impl Session {
         self.login_id = login_id.to_string();
         self.password = password.to_string();
         self.journals = parse_journals(&access);
+        self.conferences = parse_conferences(&access);
+        self.access = Some(access.clone());
         self.page = Some(access);
         Ok(())
     }
@@ -342,7 +351,9 @@ impl Session {
         if on_paper && here.has_command("Reviews") {
             self.cmd("Reviews")?;
         } else {
-            self.goto_workspace()?;
+            // The workspace may span several pages ("Papers with any status"):
+            // the paper's row is looked for on each.
+            self.find_in_workspace(reviews_cmd)?;
             self.cmd(reviews_cmd)?;
         }
         let p = self.current()?;
@@ -460,6 +471,221 @@ impl Session {
         Ok(out)
     }
 
+    /// Enter the Reviewer's workspace of journal `code` (unless already there).
+    pub fn enter_reviewer(&mut self, code: &str) -> Result<()> {
+        let here = self.journal.as_ref().is_some_and(|j| j.code.eq_ignore_ascii_case(code)) && self.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer);
+        if here && self.page.as_ref().is_some_and(|p| p.form().is_some_and(|f| f.action.ends_with("/reviewerspace.pl"))) {
+            return Ok(());
+        }
+        self.enter_journal(code)?;
+        let r = self.roles.iter().find(|r| r.kind == RoleKind::Reviewer).cloned().ok_or_else(|| anyhow!("you have no reviewer workspace in {code}"))?;
+        self.enter_role(&r.command)
+    }
+
+    /// Open a page of a review requested from you (`Review<id>`, `Confirm<id>`)
+    /// from the Reviewer's workspace, and check it is that review's.
+    fn open_my_review_page(&mut self, cmd: &str, review_id: &str, script: &str, id_field: &str) -> Result<()> {
+        self.find_in_reviewer_workspace(cmd)?;
+        self.cmd(cmd)?;
+        let p = self.current()?;
+        if !p.form().is_some_and(|f| f.action.ends_with(script)) || p.hidden(id_field).as_deref() != Some(review_id) {
+            bail!("opened '{}' instead of the page of review {review_id}", p.title);
+        }
+        Ok(())
+    }
+
+    /// The review form of a review you agreed to write ("Review the submission").
+    pub fn review_form(&mut self, review_id: &str) -> Result<ReviewForm> {
+        self.open_my_review_page(&format!("Review{review_id}"), review_id, "/reviewform.pl", "ReviewID")?;
+        parse_review_form(self.current()?).ok_or_else(|| anyhow!("the review form of review {review_id} could not be read"))
+    }
+
+    /// Fill the review form with `values` (field name → value; a ticked box
+    /// has its value, an unticked one ""), then Save it on PaperPlaza (a draft
+    /// you can still change) or, with `submit`, Submit it (final). Checked
+    /// afterwards: the saved form shows the same texts, or the submitted
+    /// review is no longer open in the workspace.
+    pub fn save_review(&mut self, review_id: &str, values: &BTreeMap<String, String>, attachment: Option<(&str, &[u8])>, copy_me: bool, submit: bool) -> Result<()> {
+        let parsed = self.review_form(review_id)?;
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        let mut form = page.form().context("the review form has no form")?.clone();
+        let mut filled = parsed.fields.clone();
+        for f in filled.iter_mut() {
+            let Some(v) = values.get(&f.name) else { continue };
+            let ok = match f.kind.as_str() {
+                "radio" if v.is_empty() => {
+                    form.clear_choice(&f.name);
+                    true
+                }
+                "radio" => form.choose(&f.name, v),
+                "checkbox" => form.set_checked(&f.name, !v.is_empty()),
+                "textarea" | "text" => {
+                    if let Some(max) = f.max_len.filter(|m| v.chars().count() > *m) {
+                        bail!("“{}” has {} characters; PaperPlaza takes at most {max}", f.label, v.chars().count());
+                    }
+                    form.set(&f.name, v)
+                }
+                "select" => form.select(&f.name, v),
+                _ => true,
+            };
+            if !ok {
+                bail!("“{}” cannot be set to '{v}' on the review form", f.label);
+            }
+            f.value = v.clone();
+        }
+        if let Some((name, bytes)) = attachment {
+            let field = parsed.fields.iter().find(|f| f.kind == "file").context("this review form takes no attachment")?;
+            form.attach(&field.name, name, bytes.to_vec());
+        }
+        if parsed.copy_box.is_some() {
+            form.set_checked("CopyToReviewer", copy_me);
+        }
+        let list = form.field_list();
+        form.set_checkbox_value("FieldList", &list);
+        let next = if submit {
+            if !parsed.can_submit {
+                bail!("the review form offers no Submit");
+            }
+            if let Some(f) = filled.iter().find(|f| f.required.is_some() && f.value.trim().is_empty()) {
+                bail!("{}", f.required.clone().unwrap_or_default());
+            }
+            self.http.submit(page, &form, Some("Submit"))?
+        } else {
+            if !parsed.can_save {
+                bail!("the review form offers no Save");
+            }
+            self.http.submit_clicking(page, &form, "Save")?
+        };
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        self.page = Some(next);
+        if submit {
+            let list = self.load_assignments(true)?;
+            match list.iter().find(|a| a.review_id == review_id) {
+                Some(a) if state_is_open(&a.state) => bail!("PaperPlaza still shows review {review_id} as '{}': check it on PaperPlaza", a.status_raw),
+                Some(_) => return Ok(()),
+                None => bail!("review {review_id} is no longer listed in your Reviewer's workspace, so its submission could not be confirmed: check it on PaperPlaza"),
+            }
+        }
+        // Saved: the form shows what was sent.
+        let again = self.review_form(review_id)?;
+        let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
+        for f in &filled {
+            let Some(g) = again.fields.iter().find(|g| g.name == f.name) else { continue };
+            if values.contains_key(&f.name) && f.kind != "file" && norm(&g.value) != norm(&f.value) {
+                bail!("PaperPlaza did not keep “{}” as written: open the review on PaperPlaza to check", f.label);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tests: start from a saved page.
+    #[cfg(test)]
+    pub fn set_page_for_test(&mut self, p: Page) {
+        self.page = Some(p);
+    }
+
+    /// A review invitation ("Accept or decline").
+    pub fn invitation(&mut self, review_id: &str) -> Result<Invitation> {
+        self.open_my_review_page(&format!("Confirm{review_id}"), review_id, "/confirmreview.pl", "Review_ID")?;
+        Ok(parse_invitation(self.current()?))
+    }
+
+    /// The manuscript offered on an invitation page.
+    pub fn invitation_manuscript(&mut self, review_id: &str) -> Result<Download> {
+        let inv = self.invitation(review_id)?;
+        if inv.manuscript_cmd.is_empty() {
+            bail!("the invitation page lists no manuscript");
+        }
+        self.fetch_file(&inv.manuscript_cmd)
+    }
+
+    /// Accept or decline a review invitation, with an optional cover note;
+    /// checked afterwards on the workspace.
+    pub fn answer_invitation(&mut self, review_id: &str, accept: bool, note: &str) -> Result<()> {
+        self.invitation(review_id)?;
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        let mut form = page.form().context("the invitation page has no form")?.clone();
+        if !form.choose("Decision", if accept { "Accept" } else { "Decline" }) {
+            bail!("the invitation page offers no Accept and Decline");
+        }
+        if !note.trim().is_empty() && !form.set("Cover_note", note) {
+            bail!("the invitation page has no cover note");
+        }
+        let next = self.http.submit(page, &form, Some("Submit"))?;
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        self.page = Some(next);
+        let list = self.load_assignments(true)?;
+        let state = list.iter().find(|a| a.review_id == review_id).map(|a| a.state.to_lowercase()).unwrap_or_default();
+        let done = if accept { state.starts_with("confirm") } else { state.is_empty() || state.starts_with("declin") };
+        if !done {
+            bail!("PaperPlaza shows review {review_id} as '{}' after answering: check it on PaperPlaza", if state.is_empty() { "not listed" } else { &state });
+        }
+        Ok(())
+    }
+
+    /// The reviews requested from you by a conference (its Reviewer's
+    /// workspace, entered from the site's Access page). Read only: the rows
+    /// carry no actions yet.
+    pub fn load_conference(&mut self, c: &Conference) -> Result<Vec<Assignment>> {
+        let access = self.access.clone().ok_or_else(|| anyhow!("not logged in"))?;
+        if !access.has_command(&c.command) {
+            bail!("the Access page offers no workspace for {}", c.name);
+        }
+        let form = access.form().context("the Access page has no form")?.clone();
+        let next = self.http.submit(&access, &form, Some(&c.command))?;
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        if !next.form().is_some_and(|f| f.action.ends_with("/revspace.pl")) {
+            bail!("“Enter” for {} opened '{}' instead of a reviewer workspace", c.name, next.title);
+        }
+        let conf = next.hidden("ConfID").unwrap_or_default();
+        let out = parse_conference_assignments(&next, &format!("conf:{conf}"), &c.name);
+        // Out of the journal's workspace: the next action (or restore) enters it again.
+        self.role = None;
+        self.page = Some(next);
+        Ok(out)
+    }
+
+    /// The reviews requested from you in every journal of your Access page
+    /// that has a Reviewer's workspace for you, with the problems met (a
+    /// journal that cannot be read is skipped). Leaves the session in the last
+    /// journal read: restore it afterwards.
+    pub fn load_assignments_everywhere(&mut self, include_all: bool) -> Result<(Vec<Assignment>, Vec<String>)> {
+        let (mut out, mut problems) = (Vec::new(), Vec::new());
+        for j in self.journals.clone() {
+            let step = (|| -> Result<Option<Vec<Assignment>>> {
+                self.enter_journal(&j.code)?;
+                if !self.roles.iter().any(|r| r.kind == RoleKind::Reviewer) {
+                    return Ok(None);
+                }
+                self.enter_reviewer(&j.code)?;
+                self.load_assignments(include_all).map(Some)
+            })();
+            match step {
+                Ok(Some(list)) => out.extend(list),
+                Ok(None) => {}
+                Err(e) if e.downcast_ref::<SessionExpired>().is_some() => return Err(e),
+                Err(e) => problems.push(format!("{}: {e:#}", j.name)),
+            }
+        }
+        for c in self.conferences.clone() {
+            match self.load_conference(&c) {
+                Ok(list) => out.extend(list),
+                Err(e) if e.downcast_ref::<SessionExpired>().is_some() => return Err(e),
+                Err(e) => problems.push(format!("{}: {e:#}", c.name)),
+            }
+        }
+        Ok((out, problems))
+    }
+
     pub fn load_reviews(&mut self, paper: &Paper) -> Result<Vec<Review>> {
         self.goto_reviews(&paper.id, &paper.reviews_cmd)?;
         Ok(parse_reviews(self.current()?, &paper.id, &paper.title, &paper.reviews_cmd))
@@ -504,6 +730,132 @@ impl Session {
             bail!("opened '{}' instead of the decision page of {}", p.title, paper.id);
         }
         Ok(())
+    }
+
+    /// A submission's Archive page (Submissions menu → Archive): through
+    /// the paper's reviews when it is in the list, else with "Go to".
+    fn open_archive(&mut self, id: &str, paper: Option<&Paper>) -> Result<()> {
+        match paper {
+            Some(p) => self.goto_reviews(&p.id, &p.reviews_cmd)?,
+            None => self.goto_submission(id)?,
+        }
+        self.cmd("Archive")?;
+        let p = self.current()?;
+        if !is_archive_of(p, id) {
+            bail!("opened '{}' instead of the archive of {}", p.title, id);
+        }
+        Ok(())
+    }
+
+    /// Open the Files page of submission `id` (Submissions menu → Files).
+    fn open_files(&mut self, id: &str, paper: Option<&Paper>) -> Result<()> {
+        match paper {
+            Some(p) => self.goto_reviews(&p.id, &p.reviews_cmd)?,
+            None => self.goto_submission(id)?,
+        }
+        self.cmd("Files")?;
+        let p = self.current()?;
+        if !is_files_of(p, id) {
+            bail!("opened '{}' instead of the files of {}", p.title, id);
+        }
+        Ok(())
+    }
+
+    /// The files of every version of submission `id`, newest first as listed.
+    pub fn paper_files(&mut self, id: &str, paper: Option<&Paper>) -> Result<Vec<PaperFile>> {
+        self.open_files(id, paper)?;
+        Ok(parse_files(self.current()?))
+    }
+
+    /// One of the files of `paper_files` (only its Download links are followed).
+    pub fn paper_file(&mut self, id: &str, paper: Option<&Paper>, cmd: &str) -> Result<Download> {
+        if !FILE_DOWNLOAD.is_match(cmd) {
+            bail!("'{cmd}' is not a file of the Files page");
+        }
+        let here = self.current()?;
+        if !(is_files_of(here, id) && here.has_command(cmd)) {
+            self.open_files(id, paper)?;
+        }
+        if !parse_files(self.current()?).iter().any(|f| f.command == cmd) {
+            bail!("the Files page of {id} does not list that file");
+        }
+        self.fetch_file(cmd)
+    }
+
+    /// Open a submission's page ("Database Entry") by its number with the
+    /// menu bar's "Go to" box, as for one that is not in your workspace list.
+    fn goto_submission(&mut self, id: &str) -> Result<()> {
+        self.goto_workspace()?;
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        if !page.has_command("GoTo") {
+            bail!("the workspace has no “Go to” box");
+        }
+        let mut form = page.form().context("the workspace has no form")?.clone();
+        if !form.set("GoToTarget", id) {
+            bail!("the workspace has no “Go to” box");
+        }
+        let next = self.http.submit(page, &form, Some("GoTo"))?;
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        if !next.title.starts_with("Database Entry") || !next.hidden("Submission_ID").is_some_and(|s| same_id(&s, id)) {
+            let title = next.title.clone();
+            self.page = Some(next);
+            bail!("“Go to {id}” opened '{title}' instead of the submission");
+        }
+        self.page = Some(next);
+        Ok(())
+    }
+
+    /// The earlier submissions a paper was resubmitted from, newest first,
+    /// from the "Previous submission ID" of each one's details.
+    pub fn previous_submissions(&mut self, paper: &Paper) -> Result<Vec<String>> {
+        self.goto_reviews(&paper.id, &paper.reviews_cmd)?;
+        self.cmd("Details")?;
+        let p = self.current()?;
+        if !p.title.starts_with("Database Entry") || !p.hidden("Submission_ID").is_some_and(|s| same_id(&s, &paper.id)) {
+            bail!("opened '{}' instead of the details of {}", p.title, paper.id);
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut prev = previous_submission_id(p);
+        while let Some(id) = prev.take() {
+            if same_id(&id, &paper.id) || out.iter().any(|o| same_id(o, &id)) || out.len() >= 10 {
+                break;
+            }
+            out.push(id.clone());
+            self.goto_submission(&id)?;
+            prev = previous_submission_id(self.current()?);
+        }
+        Ok(out)
+    }
+
+    /// Every item of the paper's Archive with its details. Only reads: each
+    /// item is opened as its link does (never Update or Delete).
+    pub fn load_archive(&mut self, id: &str, paper: Option<&Paper>) -> Result<Vec<ArchiveItem>> {
+        self.open_archive(id, paper)?;
+        let mut items = parse_archive_list(self.current()?);
+        for it in items.iter_mut() {
+            let got = self.cmd(&format!("Open{}", it.id)).and_then(|_| {
+                let p = self.current()?;
+                if !is_archive_of(p, id) {
+                    bail!("opened '{}' instead of the archive of {}", p.title, id);
+                }
+                parse_archive_item(p, &it.id).with_context(|| format!("the details of archive item {} were not shown", it.id))
+            });
+            match got {
+                Ok(fields) => it.fields = fields,
+                Err(e) if e.downcast_ref::<SessionExpired>().is_some() => return Err(e),
+                Err(e) => {
+                    it.error = e.to_string();
+                    // Back to the list for the next item.
+                    if !self.current().is_ok_and(|p| is_archive_of(p, id)) {
+                        self.open_archive(id, paper)?;
+                    }
+                }
+            }
+        }
+        Ok(items)
     }
 
     pub fn load_decision(&mut self, paper: &Paper) -> Result<DecisionPage> {
@@ -945,6 +1297,11 @@ impl Session {
                     return Err(SessionExpired.into());
                 }
                 self.page = Some(next);
+            }
+            // The site reopens the workspace on the page last shown: from the first one.
+            let here = self.current()?;
+            if !here.has_command(cmd) && here.has_command("First") && page_of(here).is_some_and(|(cur, _)| cur > 1) {
+                self.cmd("First")?;
             }
             for _ in 0..50 {
                 if self.current()?.has_command(cmd) {
@@ -1390,6 +1747,255 @@ pub fn parse_journals(page: &Page) -> Vec<Journal> {
     out
 }
 
+static FORM_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"check\('(\w+)','(options|text)','([^']*)'\)").unwrap());
+static FORM_LEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"checkcommentslength\('(\w+)',\s*(\d+)").unwrap());
+
+/// The question a form control answers: the first cell of the nearest row
+/// where the control is not in that first cell (label, then the rest as help).
+fn question_of(el: &ElementRef) -> (String, String) {
+    for tr in el.ancestors().filter_map(ElementRef::wrap).filter(|e| e.value().name() == "tr") {
+        let cs = cells(&tr);
+        let Some(i) = cs.iter().position(|c| c.descendants().any(|d| d.id() == el.id())) else { continue };
+        if i == 0 || cs.len() < 2 {
+            continue;
+        }
+        let full = visible_text(&cs[0]);
+        let label = cs[0].select(&sel("b")).next().map(|b| visible_text(&b)).filter(|b| !b.is_empty()).unwrap_or_else(|| full.clone());
+        let help = norm(&full.replacen(&label, "", 1).replace("Check length", "").replace("Fit to size", ""));
+        return (label.trim_end_matches('*').trim().to_string(), help);
+    }
+    (String::new(), String::new())
+}
+
+/// The text of a radio button or checkbox: the next cell when it sits alone
+/// in a cell of its row, else the text after it up to a line break.
+fn option_text(el: &ElementRef) -> String {
+    if let Some(tr) = el.ancestors().filter_map(ElementRef::wrap).find(|e| e.value().name() == "tr") {
+        let cs = cells(&tr);
+        if cs.len() >= 2 && cs[0].descendants().any(|d| d.id() == el.id()) && visible_text(&cs[0]).is_empty() {
+            return visible_text(&cs[1]);
+        }
+    }
+    let mut s = String::new();
+    for n in el.next_siblings() {
+        match n.value() {
+            scraper::Node::Text(t) => s.push_str(t),
+            scraper::Node::Element(e) if matches!(e.name(), "br" | "input" | "textarea" | "select" | "table") => break,
+            scraper::Node::Element(_) => s.push_str(&ElementRef::wrap(n).map(|e| visible_text(&e)).unwrap_or_default()),
+            _ => {}
+        }
+        s.push(' ');
+    }
+    norm(&s)
+}
+
+/// A review form (reviewform.pl), read from the page: the fields between the
+/// hidden `_start` and `_end` inputs, by section, with the required ones and
+/// the length limits the page's own checks name.
+pub fn parse_review_form(page: &Page) -> Option<ReviewForm> {
+    let form = page.form().filter(|f| f.action.ends_with("/reviewform.pl"))?;
+    let doc = page.doc();
+    let scripts: String = doc.select(&sel("script")).map(|s| s.text().collect::<String>()).collect();
+    let required: HashMap<String, String> = FORM_CHECK.captures_iter(&scripts).map(|c| (c[1].to_string(), c[3].to_string())).collect();
+    let limits: HashMap<String, usize> = FORM_LEN.captures_iter(&scripts).filter_map(|c| Some((c[1].to_string(), c[2].parse().ok()?))).collect();
+    let mut out = ReviewForm { review_id: page.hidden("ReviewID").unwrap_or_default(), ..Default::default() };
+    let (mut inside, mut section) = (false, String::new());
+    for el in doc.select(&sel("input, textarea, select")) {
+        let name = el.value().attr("name").unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let tag = el.value().name();
+        let ty = if tag == "input" { el.value().attr("type").unwrap_or("text").to_lowercase() } else { tag.to_string() };
+        if name == "_start" {
+            inside = true;
+            continue;
+        }
+        if name == "_end" {
+            break;
+        }
+        if !inside {
+            continue;
+        }
+        if ty == "hidden" {
+            if let Some(s) = name.strip_prefix("_start") {
+                section = s.replace('_', " ");
+            }
+            continue;
+        }
+        let kind = match ty.as_str() {
+            "radio" | "checkbox" | "file" | "textarea" | "select" => ty.clone(),
+            "submit" | "button" | "image" | "reset" => continue,
+            _ => "text".to_string(),
+        };
+        let value = el.value().attr("value").unwrap_or("").to_string();
+        let checked = el.value().attr("checked").is_some();
+        if kind == "radio"
+            && let Some(f) = out.fields.iter_mut().find(|f| f.name == name)
+        {
+            f.options.push(FormOption { value: value.clone(), label: option_text(&el) });
+            if checked {
+                f.value = value;
+            }
+            continue;
+        }
+        let (mut label, help) = question_of(&el);
+        let mut options = Vec::new();
+        let current = match kind.as_str() {
+            "radio" => {
+                options.push(FormOption { value: value.clone(), label: option_text(&el) });
+                if checked { value.clone() } else { String::new() }
+            }
+            "checkbox" => {
+                let text = option_text(&el);
+                if label.is_empty() {
+                    label = text.clone();
+                } else if !text.is_empty() {
+                    options.push(FormOption { value: value.clone(), label: text });
+                }
+                if checked { value.clone() } else { String::new() }
+            }
+            "textarea" => el.text().collect::<String>().trim_start_matches('\n').to_string(),
+            "select" => {
+                for o in el.select(&sel("option")) {
+                    options.push(FormOption { value: o.value().attr("value").map(str::to_string).unwrap_or_else(|| element_text(&o)), label: element_text(&o) });
+                }
+                el.select(&sel("option[selected]")).next().map(|o| o.value().attr("value").map(str::to_string).unwrap_or_else(|| element_text(&o))).unwrap_or_default()
+            }
+            "file" => String::new(),
+            _ => value.clone(),
+        };
+        let max_len = el.value().attr("id").and_then(|id| limits.get(id).copied());
+        out.fields.push(FormField { name: name.clone(), kind, section: section.clone(), label, help, options, value: current, required: required.get(&name).cloned(), max_len });
+    }
+    for tr in doc.select(&sel("tr")) {
+        let cs = cells(&tr);
+        if cs.len() != 2 {
+            continue;
+        }
+        match element_text(&cs[0]).as_str() {
+            "Title" if out.title.is_empty() => out.title = element_text(&cs[1]),
+            "Submission number and version" => out.number = element_text(&cs[1]),
+            _ => {}
+        }
+    }
+    out.can_save = form.controls.iter().any(|c| c.name == "Save" && c.kind == crate::page::Kind::Submit);
+    out.can_submit = form.controls.iter().any(|c| c.name == "Submit") && form.get("Command").is_some();
+    out.copy_box = doc
+        .select(&sel("input[name=CopyToReviewer]"))
+        .next()
+        .map(|el| question_of(&el).0)
+        .or_else(|| form.get("CopyToReviewer").map(|_| "Send me a copy".to_string()));
+    Some(out)
+}
+
+static INVITE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Submission number (\S+?),?\s+Version (\d+)").unwrap());
+
+/// The "Accept or Decline a Review Invitation" page (confirmreview.pl).
+pub fn parse_invitation(page: &Page) -> Invitation {
+    let doc = page.doc();
+    let mut out = Invitation { review_id: page.hidden("Review_ID").unwrap_or_default(), ..Default::default() };
+    for tr in doc.select(&sel("tr")) {
+        let cs = cells(&tr);
+        if cs.len() != 2 {
+            continue;
+        }
+        let v = || element_text(&cs[1]);
+        match element_text(&cs[0]).as_str() {
+            "References" => {
+                if let Some(c) = INVITE_REF.captures(&v()) {
+                    out.number = format!("{}.{}", &c[1], &c[2]);
+                }
+            }
+            "Title of the submission" => out.title = v(),
+            "Authors" if out.authors.is_empty() => out.authors = v(),
+            "Under review as" => out.kind = v(),
+            "Review requested by" => out.requested_by = v(),
+            "Review deadline" => out.deadline = v(),
+            "Keywords" => out.keywords = v(),
+            "Abstract" => out.abstract_text = cell_text(&cs[1]),
+            _ => {}
+        }
+    }
+    out.manuscript_cmd = page.commands().into_iter().map(|(_, c)| c).find(|c| c.starts_with("Download") && c.contains("_MS_")).unwrap_or_default();
+    out
+}
+
+static CONF_ENTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^LoginAs_Reviewer_\d+$").unwrap());
+
+/// The conferences where you review, from the site's Access page: each
+/// "Enter" (LoginAs_Reviewer_<ConfID>) under the conference's name.
+pub fn parse_conferences(page: &Page) -> Vec<Conference> {
+    let doc = page.doc();
+    let mut out = Vec::new();
+    let mut name = String::new();
+    for tr in doc.select(&sel("tr")) {
+        let cs = cells(&tr);
+        if cs.len() < 3 {
+            continue;
+        }
+        let first = element_text(&cs[0]);
+        if !first.is_empty() {
+            name = first;
+        }
+        let Some(command) = commands_in(&cs[1]).into_iter().find(|c| CONF_ENTER.is_match(c)) else { continue };
+        if !out.iter().any(|c: &Conference| c.command == command) {
+            out.push(Conference { name: name.clone(), command, about: element_text(&cs[2]) });
+        }
+    }
+    out
+}
+
+/// A conference's Reviewer's workspace (revspace.pl): Submission number,
+/// Type of submission, Requester, Authors or proposers, Title, Review ID,
+/// Status of the review.
+pub fn parse_conference_assignments(page: &Page, code: &str, venue: &str) -> Vec<Assignment> {
+    let doc = page.doc();
+    let Some(t) = find_table(&doc, &["Submission number", "Requester", "Title", "Review ID", "Status of the review"]) else { return Vec::new() };
+    let today = chrono::Local::now().date_naive();
+    let (num, kind, req, auth, title, rid, st) =
+        (t.col("Submission number"), t.col("Type of submission"), t.col("Requester"), t.col("Authors"), t.col("Title"), t.col("Review ID"), t.col("Status of the review"));
+    let mut out = Vec::new();
+    for row in &t.rows {
+        let cs = cells(row);
+        let text = |i: Option<usize>| i.and_then(|i| cs.get(i)).map(|c| element_text(c)).unwrap_or_default();
+        let review_id = text(rid);
+        if review_id.is_empty() || !review_id.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let status_raw = text(st);
+        let s = parse_status(&status_raw);
+        let open = state_is_open(&s.state);
+        out.push(Assignment {
+            journal: code.to_string(),
+            venue: venue.to_string(),
+            site: String::new(),
+            review_id,
+            reviewer_no: String::new(),
+            requested_by: text(req),
+            requester_role: String::new(),
+            requester_email: String::new(),
+            authors: text(auth),
+            title: text(title),
+            submission_id: text(num),
+            number: text(num),
+            version: String::new(),
+            kind: text(kind),
+            overdue: open && s.due.is_some_and(|d| d < today),
+            status_raw,
+            state: s.state,
+            state_date: s.date,
+            due: s.due,
+            reminders: s.reminders,
+            recommendation: String::new(),
+            can_inspect: false,
+            details_cmd: String::new(),
+            other_actions: commands_in(row),
+        });
+    }
+    out
+}
+
 pub fn parse_workspace(page: &Page) -> Vec<Paper> {
     let doc = page.doc();
     let Some(t) = find_table(&doc, &["Number.Version", "Status", "Title"]) else { return Vec::new() };
@@ -1444,8 +2050,14 @@ pub fn parse_reviews(page: &Page, paper_id: &str, paper_title: &str, reviews_cmd
     // starts the reviews of the earlier submission; their versions count within it.
     let mut from_submission = String::new();
     for row in &t.rows {
-        if let Some(c) = PREVIOUS_SUBMISSION.captures(&element_text(row)) {
+        let heading = element_text(row);
+        if let Some(c) = PREVIOUS_SUBMISSION.captures(&heading) {
             from_submission = c[1].to_string();
+            continue;
+        }
+        // The paper's own reviews under their own heading: no longer an earlier submission's.
+        if heading.starts_with("Reviews for ") && cells(row).len() < 3 {
+            from_submission.clear();
             continue;
         }
         let Some(details_cmd) = commands_in(row).into_iter().find(|c| c.starts_with("Details")) else { continue };
@@ -1519,6 +2131,8 @@ pub fn parse_assignments(page: &Page, journal: &str) -> Vec<Assignment> {
         let open = state_is_open(&s.state);
         out.push(Assignment {
             journal: journal.to_string(),
+            venue: String::new(),
+            site: String::new(),
             review_id,
             reviewer_no: text(no),
             requested_by,
@@ -1599,8 +2213,14 @@ pub fn past_reviewers_in(doc: &scraper::Html) -> Vec<PastReviewer> {
     let mut out = Vec::new();
     let mut from_submission = String::new();
     for row in &t.rows {
-        if let Some(c) = PREVIOUS_SUBMISSION.captures(&element_text(row)) {
+        let heading = element_text(row);
+        if let Some(c) = PREVIOUS_SUBMISSION.captures(&heading) {
             from_submission = c[1].to_string();
+            continue;
+        }
+        // The paper's own reviews under their own heading: no longer an earlier submission's.
+        if heading.starts_with("Reviews for ") && cells(row).len() < 3 {
+            from_submission.clear();
             continue;
         }
         let cs = cells(row);
@@ -1836,6 +2456,120 @@ pub fn parse_log(page: &Page) -> std::collections::HashMap<String, Vec<Sent>> {
         v.sort_by_key(|s| s.date);
     }
     out
+}
+
+static SUBMISSION_NO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{2}-\d{3,6}\b").unwrap());
+
+/// "Previous submission ID" on a submission's details page.
+pub fn previous_submission_id(page: &Page) -> Option<String> {
+    let doc = page.doc();
+    doc.select(&sel("tr")).find_map(|tr| {
+        let cs = tds(&tr);
+        (cs.len() == 2 && element_text(&cs[0]).trim() == "Previous submission ID")
+            .then(|| SUBMISSION_NO.find(&element_text(&cs[1])).map(|m| m.as_str().to_string()))
+            .flatten()
+    })
+}
+
+fn is_archive_of(p: &Page, id: &str) -> bool {
+    p.form().is_some_and(|f| f.action.ends_with("/archive.pl")) && p.hidden("Submission_ID").is_some_and(|s| same_id(&s, id))
+}
+
+fn is_files_of(p: &Page, id: &str) -> bool {
+    p.form().is_some_and(|f| f.action.ends_with("/files.pl")) && p.hidden("Submission_ID").is_some_and(|s| same_id(&s, id))
+}
+
+static FILE_DOWNLOAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Download\w+$").unwrap());
+
+/// The table of a Files page: Version, Timestamp, Type, Extension, Size,
+/// with a Download link in each row.
+pub fn parse_files(page: &Page) -> Vec<PaperFile> {
+    let doc = page.doc();
+    let Some(t) = find_table(&doc, &["Version", "Timestamp", "Type", "Extension", "Size"]) else { return Vec::new() };
+    let (Some(ver), Some(time), Some(kind), Some(ext), Some(size)) = (t.col("Version"), t.col("Timestamp"), t.col("Type"), t.col("Extension"), t.col("Size")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tr in &t.rows {
+        let cs = cells(tr);
+        let Some(command) = commands_in(tr).into_iter().find(|c| FILE_DOWNLOAD.is_match(c)) else { continue };
+        let at = |i: usize| cs.get(i).map(|c| cell_text(c).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        out.push(PaperFile { version: at(ver), when: at(time), kind: at(kind), extension: at(ext), size: at(size), command });
+    }
+    out
+}
+
+static ARCHIVE_OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Open(\d+)$").unwrap());
+
+/// The items listed on an Archive page, newest first as shown.
+pub fn parse_archive_list(page: &Page) -> Vec<ArchiveItem> {
+    let doc = page.doc();
+    let Some(t) = find_table(&doc, &["Archive ID", "Timestamp", "Version", "Description", "User"]) else { return Vec::new() };
+    let (Some(id), Some(time), Some(ver), Some(desc), Some(user)) =
+        (t.col("Archive ID"), t.col("Timestamp"), t.col("Version"), t.col("Description"), t.col("User"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tr in &t.rows {
+        let cs = cells(tr);
+        let Some(d) = cs.get(desc) else { continue };
+        // The item's own link (Open<ID>), which must match its ID.
+        let opens: Vec<String> = commands_in(d).into_iter().filter_map(|c| ARCHIVE_OPEN.captures(&c).map(|m| m[1].to_string())).collect();
+        let n = cs.get(id).map(|c| cell_text(c)).unwrap_or_default();
+        if n.is_empty() || !opens.contains(&n) {
+            continue;
+        }
+        let when = cs.get(time).map(|c| cell_text(c)).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        let stamp = chrono::NaiveDateTime::parse_from_str(&when, "%B %d, %Y %H:%M").map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+        let description = cell_text(d);
+        out.push(ArchiveItem {
+            id: n,
+            stamp,
+            when,
+            version: cs.get(ver).map(|c| cell_text(c)).unwrap_or_default(),
+            kind: archive_kind(&description),
+            description,
+            user: cs.get(user).map(|c| cell_text(c)).unwrap_or_default(),
+            ..Default::default()
+        });
+    }
+    out
+}
+
+fn archive_kind(description: &str) -> &'static str {
+    if description.starts_with("Publication decision draft") {
+        "draft"
+    } else if description.starts_with("Publication decision") {
+        "decision"
+    } else if description.starts_with("Email with subject") {
+        "email"
+    } else if description.starts_with("Message with subject") {
+        "message"
+    } else {
+        "other"
+    }
+}
+
+/// The fields of the item shown in the page's details window ("Details of
+/// Archive Item <ID>"), without those already in the list.
+pub fn parse_archive_item(page: &Page, id: &str) -> Option<Vec<(String, String)>> {
+    let doc = page.doc();
+    let win = doc.select(&sel("div#details")).find(|d| element_text(d).contains(&format!("Details of Archive Item {id}")))?;
+    const LISTED: [&str; 7] = ["Description", "Time stamp", "Last updated", "User", "Submission ID", "Submission number", "Version"];
+    let mut out = Vec::new();
+    for tr in win.select(&sel("tr")) {
+        let cs = tds(&tr);
+        if cs.len() != 2 || cs[0].select(&sel("table")).next().is_some() || cs[1].select(&sel("table")).next().is_some() {
+            continue;
+        }
+        let label = element_text(&cs[0]).trim().to_string();
+        if label.is_empty() || LISTED.contains(&label.as_str()) {
+            continue;
+        }
+        out.push((label, cell_text(&cs[1])));
+    }
+    Some(out)
 }
 
 /// What saving a draft decision gave.

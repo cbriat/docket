@@ -49,6 +49,9 @@ pub struct Config {
     /// How the table opens.
     #[serde(default)]
     pub table: TableDefaults,
+    /// Keep ~/Downloads/Docket deadlines.ics up to date whenever a list is read.
+    #[serde(default)]
+    pub calendar_file: bool,
 }
 
 /// When the automatic invitations and the site notes run.
@@ -104,11 +107,19 @@ pub struct Notify {
     pub invitations: bool,
     pub notes: bool,
     pub problems: bool,
+    /// A review came in.
+    pub received: bool,
+    /// An open review passed its due date.
+    pub overdue: bool,
+    /// All the reviews of a paper's current version are in.
+    pub ready: bool,
+    /// Your own reviews: a new request, due within three days, overdue.
+    pub mine: bool,
 }
 
 impl Default for Notify {
     fn default() -> Self {
-        Notify { invitations: true, notes: true, problems: true }
+        Notify { invitations: true, notes: true, problems: true, received: true, overdue: true, ready: true, mine: true }
     }
 }
 
@@ -330,7 +341,7 @@ pub fn save_config(c: &Config) -> Result<()> {
 /// schedules, the site notes and what was already sent, the decision
 /// templates and the private memos on reviews.
 /// Passwords stay in the Keychain.
-const SETTINGS_FILES: [&str; 6] = ["config.json", "templates.json", "schedules.json", "notes.json", "decision_templates.json", "memos.json"];
+const SETTINGS_FILES: [&str; 7] = ["config.json", "templates.json", "schedules.json", "notes.json", "decision_templates.json", "memos.json", "history.json"];
 const SETTINGS_FORMAT: &str = "Docket settings";
 
 /// All settings in one JSON document.

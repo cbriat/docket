@@ -66,6 +66,15 @@ tr.review.old td { color: var(--muted); }
 th.c-fold, th.c-sel { width: 30px; padding-right: 0; }
 tr.paper td:nth-child(-n+2), tr.review td:nth-child(-n+2) { padding-right: 0; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--chip); }
+.rv-col h4 { margin: 12px 0 4px; }
+.rv-col pre { white-space: pre-wrap; max-height: 24em; overflow: auto; margin: 4px 0; }
+.rv-done { opacity: .55; }
+.hitem { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.hitem.final { border-color: var(--accent, #5b8def); border-width: 2px; }
+.hitem .hhead { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.hitem .hnote { margin: 6px 0 2px; padding: 6px 10px; border-left: 3px solid var(--line); background: var(--chip); border-radius: 4px; white-space: pre-wrap; }
+.hitem pre { white-space: pre-wrap; font-family: inherit; margin: 6px 0; max-height: 18em; overflow-y: auto; overscroll-behavior: contain; }
+.hver { margin: 18px 0 4px; font-weight: 600; }
 .badge.s-ready { background: color-mix(in srgb, var(--ok) 25%, transparent); }
 .badge.s-queued { background: transparent; border: 1px dashed var(--line); color: var(--muted); }
 .s-confirmed { color: var(--accent); } .s-received, .s-submitted { color: var(--ok); } .s-canceled, .s-declined { color: var(--muted); }
@@ -233,6 +242,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
       <input type="search" id="q" placeholder="Search reviewer, paper, title…">
       <select id="fState"></select>
       <label class="inline" style="margin:0"><input type="checkbox" id="includeAll"> <span id="includeAllLabel">Papers with any status</span></label>
+      <label class="inline hidden" style="margin:0" id="allJournalsBox" title="Your review requests in every journal and conference of this site and of the other sites where your password is saved (IFAC, PaperCept…), each read in turn"><input type="checkbox" id="allJournals"> All journals and conferences</label>
       <span class="spacer"></span>
       <span class="muted" id="counts"></span>
       <button id="btnDecisions" class="hidden">Decisions</button>
@@ -289,6 +299,8 @@ function setMode(m) {
   const want = m === "editor" && prefs().table && prefs().table.filter;
   $("fState").value = want && FILTERS.editor.some(([v]) => v === want) ? want : (m === "editor" ? "open" : "all");
   $("includeAllLabel").textContent = m === "editor" ? "Papers with any status" : "Past reviews too";
+  $("allJournalsBox").classList.toggle("hidden", m !== "reviewer");
+  if (m !== "editor") $("btnDecisions").classList.add("hidden");
   $("q").placeholder = m === "editor" ? "Search reviewer, paper, title…" : "Search paper, title, authors, editor…";
 }
 
@@ -527,6 +539,16 @@ $("btnForget").onclick = async () => { const site = $("site").value; S = await a
 $("btnLogout").onclick = async () => { S = await api("logout", {}, "Logging out…"); papers = []; reviews = []; assignments = []; selected.clear(); renderHeader(); updateBar(); showLogin(); };
 $("btnReload").onclick = () => load();
 $("includeAll").onchange = () => load();
+// Reviewer: every journal's requests in one list (kept in this browser).
+const allJournalsOn = () => { try { return localStorage.getItem("docket.reviewer.all") === "1"; } catch { return false; } };
+$("allJournals").onchange = () => { try { localStorage.setItem("docket.reviewer.all", $("allJournals").checked ? "1" : "0"); } catch { /* not kept */ } load(); };
+// A reviewer row: by journal and review ID (IDs may repeat across journals).
+const aKey = (a) => `${a.site || ""}|${a.journal}|${a.review_id}`;
+const aFind = (k) => assignments.find((x) => aKey(x) === k) || assignments.find((x) => x.review_id === k);
+const journalName = (code) => ((S.journals || []).find((j) => j.code === code) || {}).name || code.toUpperCase();
+// A row's journal or conference ("CDC 2026").
+const venueOf = (a) => a.venue || journalName(a.journal);
+const aReq = (a) => ({ review_id: a.review_id, journal: a.journal, site: a.site || "" });
 
 async function afterLogin() {
   if (prefs().table) $("includeAll").checked = !!prefs().table.include_all;
@@ -575,8 +597,10 @@ async function load(fromCache) {
   try {
     const reviewer = S.role && S.role.kind === "reviewer";
     const include_all = $("includeAll").checked;
-    let j = fromCache === true ? await api("load", { include_all, cached: true }) : null;
-    if (!j || !j.cached) j = await api("load", { include_all }, reviewer ? "Reading your review requests from PaperPlaza…" : "Reading your papers and reviews from PaperPlaza…");
+    const all_journals = reviewer && allJournalsOn();
+    $("allJournals").checked = all_journals;
+    let j = fromCache === true ? await api("load", { include_all, all_journals, cached: true }) : null;
+    if (!j || !j.cached) j = await api("load", { include_all, all_journals }, reviewer ? `Reading your review requests from ${all_journals ? "every journal and site (one after the other)" : "PaperPlaza"}…` : "Reading your papers and reviews from PaperPlaza…");
     asOf = j.cached ? j.as_of : "";
     setMode(j.mode);
     papers = j.papers || []; reviews = j.reviews || []; assignments = j.assignments || [];
@@ -635,7 +659,8 @@ const fmt = (d) => d ? new Date(d + "T12:00:00").toLocaleDateString(undefined, {
 
 function renderAssignments() {
   const shown = assignments.filter(matchesA);
-  const where = S.journal ? S.journal.name : "this journal";
+  const many = new Set(assignments.map((a) => a.journal)).size > 1 || (mode === "reviewer" && $("allJournals").checked);
+  const where = many ? "any journal" : S.journal ? S.journal.name : "this journal";
   $("counts").textContent = `${shown.length} of ${assignments.length} review requests shown${asOfNote()}`;
   if (!assignments.length) {
     $("tableWrap").innerHTML = `<div class="card muted">${$("includeAll").checked ? `No reviews in ${esc(where)}.` : `No current review requests in ${esc(where)}. Tick “Past reviews too” to see the reviews you have done.`}</div>`;
@@ -645,8 +670,8 @@ function renderAssignments() {
   for (const a of shown) {
     const st = a.state.toLowerCase().split(" ")[0];
     const who = a.requester_email ? `<a href="mailto:${esc(a.requester_email)}">${esc(a.requested_by)}</a>` : esc(a.requested_by);
-    h += `<tr data-aid="${esc(a.review_id)}" title="Right-click for details">
-      <td>${esc(a.number)} — ${esc(a.title)}<div class="muted small">${esc(a.kind)} · version ${esc(a.version)} · ${esc(a.authors)}</div></td>
+    h += `<tr data-aid="${esc(aKey(a))}" title="Right-click for details">
+      <td>${many ? `<span class="badge">${esc(venueOf(a))}</span> ` : ""}${esc(a.number)} — ${esc(a.title)}<div class="muted small">${esc(a.kind)} · version ${esc(a.version)} · ${esc(a.authors)}</div></td>
       <td>${who}<div class="muted small">${esc(a.requester_role)}</div></td>
       <td class="muted">${esc(a.review_id)}</td>
       <td><span class="badge s-${esc(st)}">${esc(a.state)}</span> <span class="muted small nowrap">${fmt(a.state_date)}${a.reminders ? ` · reminded${a.reminders > 1 ? ` ${a.reminders}×` : ""}` : ""}</span></td>
@@ -754,7 +779,7 @@ function render() {
         const sum = tallyOf(inRound);
         const part = list.length + qList.length < inRound.length + qAll.length ? ` · ${list.length + qList.length} shown` : "";
         const counted = inRound.length ? `${inRound.length} review${inRound.length === 1 ? "" : "s"} (${esc(sum)})` : "no reviews yet";
-        h += `<tr class="round"><td>${q ? "" : `<button class="tog" data-round="${esc(key)}" title="${hide ? "Show" : "Hide"} the reviews of this version">${hide ? "+" : "−"}</button>`}</td><td></td>
+        h += `<tr class="round" data-hpaper="${esc(p.id)}" data-hsub="${esc(head.from_submission || "")}" data-hver="${esc(head.version || "")}"><td>${q ? "" : `<button class="tog" data-round="${esc(key)}" title="${hide ? "Show" : "Hide"} the reviews of this version">${hide ? "+" : "−"}</button>`}</td><td></td>
           <td colspan="5">${esc(roundLabel(head, p))}<span class="small" style="font-weight:400"> · ${counted}${qAll.length ? ` · ${qAll.length} queued` : ""}${part}</span></td></tr>`;
       }
       if (hide) continue;
@@ -805,6 +830,10 @@ function render() {
   for (const b of document.querySelectorAll("[data-fold]")) b.onclick = () => { folded.has(b.dataset.fold) ? folded.delete(b.dataset.fold) : folded.add(b.dataset.fold); saveFolded(); render(); };
   if ($("foldAll")) $("foldAll").onclick = () => { if (allShut) { for (const p of papers) folded.delete(p.id); } else for (const p of papers) folded.add(p.id); saveFolded(); render(); };
   for (const tr of document.querySelectorAll("tr.paper[data-pid]")) tr.oncontextmenu = (e) => paperMenu(e, tr.dataset.pid);
+  for (const tr of document.querySelectorAll("tr.round[data-hpaper]")) tr.oncontextmenu = (e) => openMenu(e, [
+    { label: tr.dataset.hsub ? `History of submission ${tr.dataset.hsub}…` : `Decisions and messages of version ${tr.dataset.hver}…`,
+      run: () => historyWindow(tr.dataset.hpaper, { sub: tr.dataset.hsub, ver: tr.dataset.hver }) },
+  ]);
   for (const tr of document.querySelectorAll("tr.review[data-id]")) tr.oncontextmenu = (e) => reviewMenu(e, tr.dataset.id);
   for (const cb of document.querySelectorAll("[data-paper]")) cb.onchange = () => {
     for (const r of shown.filter((x) => x.paper_id === cb.dataset.paper)) cb.checked ? selected.add(r.review_id) : selected.delete(r.review_id);
@@ -1249,6 +1278,8 @@ function paperMenu(e, pid) {
     { label: `Read the submitted reviews (${all.filter(isDone).length})`, disabled: all.some(isDone) ? "" : "No submitted reviews", run: () => reviewsWindow(all.filter(isDone).sort((a, b) => roundOrder(a) - roundOrder(b)).map((r) => r.review_id)) },
     { label: p && earlierToAsk(p) ? "Re-invite earlier reviewers or find others…" : "Find reviewers and invite…", run: () => pickerWindow(pid) },
     { label: p && decisionReady(p) ? "Prepare the decision (ready)…" : "Prepare the decision…", run: () => decisionWindow(pid) },
+    { label: "Past decisions and messages…", run: () => historyWindow(pid) },
+    { label: "Revision check…", disabled: p && previousRound(p) ? "" : "No earlier version or submission", run: () => revisionWindow(pid) },
     { label: "Refresh this paper", disabled: refreshing.has(pid) ? "Being read again" : "", run: () => refreshPaper(pid) },
     { label: `Message the senior editor${p && p.editor ? ` (${p.editor.replace(/\s*\(\d+\)\s*$/, "")})` : ""}…`, disabled: viewerNote(), run: () => staffWindow(pid) },
     { label: folded.has(pid) ? "Show its reviews" : "Hide its reviews", run: () => { folded.has(pid) ? folded.delete(pid) : folded.add(pid); saveFolded(); render(); } },
@@ -1282,14 +1313,18 @@ function reviewMenu(e, rid) {
   ]);
 }
 function assignmentMenu(e, id) {
-  const a = assignments.find((x) => x.review_id === id);
+  const a = aFind(id);
   if (!a) return;
+  const canAnswer = a.other_actions.includes(`Confirm${a.review_id}`), canWrite = a.other_actions.includes(`Review${a.review_id}`);
   openMenu(e, [
+    ...(canAnswer ? [{ label: "Accept or decline…", disabled: viewerNote(), run: () => popOut("invite", { review: id }, `Review invitation — ${a.number}`, [900, 900], () => invitationForm(id)) }] : []),
+    ...(canWrite ? [{ label: "Write the review…", run: () => popOut("write", { review: id }, `Review of ${a.number}`, [1100, 1000], () => writeForm(id)) }] : []),
     { label: "Open the paper (files)…", disabled: a.details_cmd ? "" : "No link to the files in the workspace", run: () => submissionFiles(id) },
     { label: "Read the reviews", disabled: a.can_inspect ? "" : "Available once your review is submitted", run: () => popOut("inspect", { review: id }, `Reviews of ${a.number}`, [960, 980], () => inspect(id)) },
+    { label: "History of this paper…", disabled: a.venue ? "Not available for conferences yet" : "", run: () => popOut("myhistory", { review: id }, `History of ${a.number}`, [1000, 1000], () => myHistory(id)) },
     { label: "Details and status", run: () => assignmentDetails(id) },
     { label: `E-mail ${a.requested_by}`, disabled: a.requester_email ? "" : "No e-mail address shown", run: () => {
-      location.href = `mailto:${a.requester_email}?subject=${encodeURIComponent(`${S.journal ? S.journal.name + " " : ""}${a.number}: review ${a.review_id}`)}`; } },
+      location.href = `mailto:${a.requester_email}?subject=${encodeURIComponent(`${venueOf(a)} ${a.number}: review ${a.review_id}`)}`; } },
     { label: "Copy the paper number", run: () => navigator.clipboard.writeText(a.number) },
   ]);
 }
@@ -1442,14 +1477,14 @@ function wireFiles(el, files, req) {
 }
 // Reviewer: the files PaperPlaza lists for the submission.
 async function submissionFiles(id) {
-  const a = assignments.find((x) => x.review_id === id);
+  const a = aFind(id);
   if (!a) return;
   let files;
-  try { files = (await api("submission_files", { review_id: id }, "Reading the submission files from PaperPlaza…")).files; } catch (e) { return say(e.message); }
-  if (files.length === 1) return openFile({ kind: "submission", review_id: id, command: files[0].command, label: files[0].label }, "the file");
+  try { files = (await api("submission_files", aReq(a), "Reading the submission files from PaperPlaza…")).files; } catch (e) { return say(e.message); }
+  if (files.length === 1) return openFile({ kind: "submission", ...aReq(a), command: files[0].command, label: files[0].label }, "the file");
   openDialog(`Files of ${a.number}`, files.length ? fileButtons(files) : `<div class="muted">PaperPlaza lists no files for this submission (it shows them only while the paper is under review).</div>`, `<button class="primary" id="dClose">Close</button>`);
   closeOnly();
-  wireFiles($("dlgBody"), files, { kind: "submission", review_id: id });
+  wireFiles($("dlgBody"), files, { kind: "submission", ...aReq(a) });
 }
 
 const longText = (t) => `<div class="qa"><div class="a">${esc(t)}</div></div>`;
@@ -1475,11 +1510,11 @@ async function readReviews(ids) {
 }
 // The reviews of a paper you reviewed (reviewer).
 async function inspect(id) {
-  const a = assignments.find((x) => x.review_id === id);
+  const a = aFind(id);
   openDialog(`Reviews of ${a ? a.number : ""}`, `<div id="rvMsg" class="muted small">Reading from PaperPlaza…</div>`, `<button class="primary" id="dClose">Close</button>`);
   closeOnly();
   try {
-    const { inspection: x } = await api("inspect", { review_id: id });
+    const { inspection: x } = await api("inspect", a ? aReq(a) : { review_id: id });
     if (!$("rvMsg")) return;
     $("rvMsg").outerHTML = kv([["Title", esc(x.title)], ["Authors", esc(x.authors)], ["Current version", esc(x.current_version)], ["Status", esc(x.current_status)], ["Type", esc(x.kind)]]) +
       `<div class="muted small">You may only see the reviews of the versions you reviewed yourself.</div>` +
@@ -1489,10 +1524,167 @@ async function inspect(id) {
   } catch (e) { if ($("rvMsg")) { $("rvMsg").className = "err small"; $("rvMsg").textContent = e.message; } }
 }
 
+// ------------------------------------------- reviewer: invitations and reviews
+// An invitation: the paper, then Accept or Decline (with an optional note), on PaperPlaza's own page.
+async function invitationForm(id) {
+  const a = aFind(id);
+  if (!a) return say("This review is not in the list; reload it in the main window.");
+  let inv;
+  try { inv = (await api("invitation", aReq(a), "Opening the invitation on PaperPlaza…")).invitation; } catch (e) { return say(e.message); }
+  openDialog(`Review invitation — ${venueOf(a)} ${inv.number || a.number}`, kv([
+    ["Title", esc(inv.title)], ["Authors", esc(inv.authors)], ["Under review as", esc(inv.kind)],
+    ["Requested by", esc(inv.requested_by)], ["Review deadline", `<strong>${esc(inv.deadline)}</strong>`],
+    ["Keywords", esc(inv.keywords)], ["Abstract", `<div style="white-space:pre-wrap">${esc(inv.abstract_text)}</div>`],
+  ]) + `${inv.manuscript_cmd ? `<div class="files"><button id="ivMs">Open the manuscript (PDF)</button></div>` : ""}
+    <label for="ivNote">Cover note <span class="muted small">(optional; if you decline, PaperPlaza suggests naming someone competent who is willing to review)</span></label>
+    <textarea id="ivNote" rows="5"></textarea><div class="err" id="dErr"></div>`,
+    `<button id="dClose">Close</button><button id="ivNo">Decline…</button><button class="primary" id="ivYes">Accept…</button>`);
+  closeOnly();
+  if ($("ivMs")) $("ivMs").onclick = () => openFile({ kind: "invitation", ...aReq(a) }, "the manuscript");
+  const answer = async (accept) => {
+    $("dErr").textContent = "";
+    const sure = await ask(`${accept ? "Accept" : "Decline"} to review ${inv.number || a.number}${accept ? ` by ${inv.deadline}` : ""}? PaperPlaza sends your answer to ${a.requested_by} and a copy to you.`, accept ? "Accept" : "Decline");
+    if (!sure) return;
+    try {
+      await api("invitation_answer", { ...aReq(a), accept, note: $("ivNote").value }, accept ? "Accepting on PaperPlaza…" : "Declining on PaperPlaza…");
+      tell("reload", {});
+      if (!VIEW) load();
+      $("dlgBody").innerHTML = `<p>${accept ? "Accepted" : "Declined"}: PaperPlaza now shows review ${esc(a.review_id)} as ${accept ? "confirmed" : "declined"}.</p>`;
+      $("dlgFoot").innerHTML = `<button class="primary" id="dClose">Close</button>`;
+      closeOnly();
+    } catch (e) { $("dErr").textContent = e.message; }
+  };
+  $("ivYes").onclick = () => answer(true);
+  $("ivNo").onclick = () => answer(false);
+}
+
+// The review form, read from PaperPlaza (each journal and conference has its
+// own questions): Save keeps a draft there, Submit sends it for good. What you
+// type is also kept on this computer until it is submitted.
+async function writeForm(id) {
+  const a = aFind(id);
+  if (!a) return say("This review is not in the list; reload it in the main window.");
+  let f;
+  try { f = (await api("review_form", aReq(a), "Opening the review form on PaperPlaza…")).form; } catch (e) { return say(e.message); }
+  const key = `docket.review.${a.site || ""}.${a.journal}.${a.review_id}`;
+  let local = null;
+  try { local = JSON.parse(localStorage.getItem(key) || "null"); } catch { /* none */ }
+  const site = Object.fromEntries(f.fields.map((x) => [x.name, x.value]));
+  const differs = local && f.fields.some((x) => x.kind !== "file" && (local.values[x.name] ?? "") !== (site[x.name] ?? ""));
+  const start = differs ? { ...site, ...local.values } : site;
+  const sections = [...new Set(f.fields.map((x) => x.section))];
+  const fieldHtml = (x) => {
+    const v = start[x.name] ?? "";
+    const req = x.required ? ` <span class="err" title="Required">*</span>` : "";
+    const help = x.help ? `<div class="muted small" style="white-space:pre-wrap">${esc(x.help)}</div>` : "";
+    if (x.kind === "radio") return `<fieldset class="rf"><legend><strong>${esc(x.label)}</strong>${req}</legend>${help}${x.options.map((o) =>
+      `<label class="inline" style="display:block"><input type="radio" name="rf_${esc(x.name)}" value="${esc(o.value)}" ${o.value === v ? "checked" : ""}> ${o.value !== o.label ? `<strong>${esc(o.value)}</strong> ` : ""}${esc(o.label)}</label>`).join("")}
+      ${x.required ? "" : `<button type="button" class="link small" data-clear="${esc(x.name)}">Clear</button>`}</fieldset>`;
+    if (x.kind === "checkbox") return `<label class="inline" style="display:block; margin:6px 0"><input type="checkbox" data-f="${esc(x.name)}" value="${esc(x.options[0] ? x.options[0].value : "Yes")}" ${v ? "checked" : ""}> ${esc(x.label)}${x.options[0] ? ` — ${esc(x.options[0].label)}` : ""}</label>`;
+    if (x.kind === "textarea") return `<label><strong>${esc(x.label)}</strong>${req} <span class="muted small" data-count="${esc(x.name)}"></span></label>${help}
+      <textarea data-f="${esc(x.name)}" ${x.max_len ? `data-max="${x.max_len}"` : ""} rows="${x.max_len && x.max_len <= 2000 ? 8 : 18}" style="width:100%">${esc(v)}</textarea>`;
+    if (x.kind === "file") return `<label><strong>${esc(x.label)}</strong></label>${help}<input type="file" id="rfFile" accept="application/pdf">`;
+    if (x.kind === "select") return `<label><strong>${esc(x.label)}</strong>${req}</label>${help}<select data-f="${esc(x.name)}">${x.options.map((o) => `<option value="${esc(o.value)}" ${o.value === v ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`;
+    return `<label><strong>${esc(x.label)}</strong>${req}</label>${help}<input type="text" data-f="${esc(x.name)}" value="${esc(v)}">`;
+  };
+  openDialog(`Review of ${venueOf(a)} ${a.number}`, `
+    <div class="note small">${esc(f.title || a.title)}<br>${esc(f.number || a.number)} · review ${esc(a.review_id)}${a.due ? ` · due <strong>${esc(fmt(a.due))}</strong>` : ""}.
+      <em>Save on PaperPlaza</em> keeps a draft you can change; <em>Submit…</em> sends the review for good (it cannot be changed afterwards).</div>
+    ${differs ? `<div class="note small">Your unsaved text from this computer (${esc(local.at)}) is shown, not the version saved on PaperPlaza.</div>` : ""}
+    <div class="row" style="margin:6px 0"><button id="rfPaper">Open the paper (files)…</button></div>
+    ${sections.map((s) => `<h4 style="margin:16px 0 4px">${esc(s)}</h4>` + f.fields.filter((x) => x.section === s).map(fieldHtml).join("")).join("")}
+    ${f.copy_box ? `<label class="inline" style="margin-top:10px"><input type="checkbox" id="rfCopy" checked> ${esc(f.copy_box)}</label>` : ""}
+    <div id="rfMsg" class="small"></div><div class="err" id="dErr"></div>`,
+    `<button id="dClose">Close</button>${f.can_save ? `<button id="rfSave">Save on PaperPlaza</button>` : ""}${f.can_submit ? `<button class="primary" id="rfSubmit">Submit…</button>` : ""}`);
+  dlg.classList.add("wide");
+  closeOnly();
+  $("rfPaper").onclick = () => submissionFiles(id);
+  const body = $("dlgBody");
+  const values = () => {
+    const v = {};
+    for (const x of f.fields) {
+      if (x.kind === "radio") { const c = body.querySelector(`input[name="rf_${CSS.escape(x.name)}"]:checked`); v[x.name] = c ? c.value : ""; }
+      else if (x.kind === "checkbox") { const c = body.querySelector(`[data-f="${CSS.escape(x.name)}"]`); v[x.name] = c && c.checked ? c.value : ""; }
+      else if (x.kind !== "file") { const c = body.querySelector(`[data-f="${CSS.escape(x.name)}"]`); v[x.name] = c ? c.value : ""; }
+    }
+    return v;
+  };
+  const keep = () => { try { localStorage.setItem(key, JSON.stringify({ at: new Date().toLocaleString(), values: values() })); } catch { /* not kept */ } };
+  const count = () => {
+    for (const t of body.querySelectorAll("textarea[data-f]")) {
+      const n = t.value.length, max = Number(t.dataset.max) || 0, el = body.querySelector(`[data-count="${CSS.escape(t.dataset.f)}"]`);
+      if (el) { el.textContent = max ? `${n} / ${max} characters` : `${n} characters`; el.className = `small ${max && n > max ? "err" : "muted"}`; }
+    }
+  };
+  body.addEventListener("input", () => { count(); keep(); });
+  body.addEventListener("change", keep);
+  for (const b of body.querySelectorAll("[data-clear]")) b.onclick = () => { for (const r of body.querySelectorAll(`input[name="rf_${CSS.escape(b.dataset.clear)}"]`)) r.checked = false; keep(); };
+  count();
+  const send = async (submit) => {
+    $("dErr").textContent = ""; $("rfMsg").textContent = "";
+    const v = values();
+    const long = f.fields.find((x) => x.max_len && (v[x.name] || "").length > x.max_len);
+    if (long) { $("dErr").textContent = `“${long.label}” is longer than ${long.max_len} characters.`; return; }
+    if (submit) {
+      const missing = f.fields.find((x) => x.required && !(v[x.name] || "").trim());
+      if (missing) { $("dErr").textContent = missing.required; return; }
+      const rec = f.fields.find((x) => x.kind === "radio" && x.required);
+      const recText = rec ? (rec.options.find((o) => o.value === v[rec.name]) || {}).label || v[rec.name] : "";
+      if (!await ask(`Submit your review of ${a.number}${rec ? ` with the recommendation ${v[rec.name]} (${recText})` : ""}? It cannot be changed afterwards.`, "Submit")) return;
+    }
+    let attachment_name = "", attachment_b64 = "";
+    const file = $("rfFile") && $("rfFile").files[0];
+    if (file) {
+      if (file.size > 5 * 1024 * 1024) { $("dErr").textContent = "The attachment is larger than 5 MB."; return; }
+      attachment_name = file.name;
+      attachment_b64 = await new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.readAsDataURL(file); });
+    }
+    try {
+      await api("review_save", { ...aReq(a), values: v, submit, copy_me: !!($("rfCopy") && $("rfCopy").checked), attachment_name, attachment_b64 },
+        submit ? "Submitting the review on PaperPlaza…" : "Saving the review on PaperPlaza…");
+      if (submit) {
+        try { localStorage.removeItem(key); } catch { /* none */ }
+        tell("reload", {});
+        if (!VIEW) load();
+        $("dlgBody").innerHTML = `<p>Submitted: PaperPlaza now shows your review of ${esc(a.number)} as submitted.</p>`;
+        $("dlgFoot").innerHTML = `<button class="primary" id="dClose">Close</button>`;
+        closeOnly();
+      } else {
+        keep();
+        if ($("rfFile")) $("rfFile").value = "";
+        $("rfMsg").textContent = `Saved on PaperPlaza at ${new Date().toLocaleTimeString()} (not submitted)${file ? `, with ${file.name}` : ""}.`;
+      }
+    } catch (e) { $("dErr").textContent = e.message; }
+  };
+  if ($("rfSave")) $("rfSave").onclick = () => send(false);
+  if ($("rfSubmit")) $("rfSubmit").onclick = () => send(true);
+}
+
+// A paper you review or reviewed: your requests for all its versions, then
+// the reviews and decisions of the versions you reviewed ("Inspect the reviews").
+async function myHistory(id) {
+  const a = aFind(id);
+  if (!a) return say("This review is not in the list; reload it in the main window.");
+  openDialog(`History of ${a.number}`, `<div class="note small">${esc(venueOf(a))} ${esc(a.number)} — ${esc(a.title)}</div><div id="mhBody" class="muted small">Reading your reviews of this paper from PaperPlaza…</div>`, `<button class="primary" id="dClose">Close</button>`);
+  closeOnly();
+  try {
+    const j = await api("my_history", aReq(a));
+    if (!$("mhBody")) return;
+    const mine = `<h4 style="margin:12px 0 4px">Your requests for this paper</h4>` + j.mine.map((b) => `<div class="item"><strong>Version ${esc(b.version)}</strong> <span class="muted small">· review ${esc(b.review_id)} · requested by ${esc(b.requested_by)} · ${esc(b.status_raw)}${b.recommendation ? ` · your recommendation ${esc(b.recommendation)}` : ""}</span></div>`).join("");
+    const x = j.inspection;
+    const past = x ? `<h4 style="margin:16px 0 4px">Reviews and decisions of the versions you reviewed</h4>
+      <div class="muted small">${esc(x.current_status)} · current version ${esc(x.current_version)}. PaperPlaza shows a version's reviews and decision only once your own review of it is in.</div>` +
+      x.versions.map((v) => `<h4 style="margin:16px 0 4px">${esc(v.heading)}</h4>` +
+        v.decisions.map((d) => `<div class="hitem final small">${esc(d)}</div>`).join("") +
+        v.reviews.map((r) => `<div class="item ${r.mine ? "good" : ""}"><div><strong>Reviewer ${esc(r.reviewer_no)}</strong>${r.mine ? " (you)" : ""} <span class="muted small">· recommendation ${esc(r.recommendation || "none")}</span></div>${r.comments ? longText(r.comments) : `<div class="muted small">No comments to the author.</div>`}</div>`).join("")).join("")
+      : `<div class="muted small" style="margin-top:12px">No earlier review of yours on this paper has been submitted yet, so PaperPlaza shows no other reviews or decisions.</div>`;
+    $("mhBody").outerHTML = mine + past;
+  } catch (e) { if ($("mhBody")) { $("mhBody").className = "err small"; $("mhBody").textContent = e.message; } }
+}
 const kv = (rows) => `<dl class="kv">${rows.filter(([, v]) => v).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
 function closeOnly() { $("dClose").onclick = () => dlg.close(); }
 function assignmentDetails(id) {
-  const a = assignments.find((x) => x.review_id === id);
+  const a = aFind(id);
   if (!a) return;
   openDialog(`${a.number} — review ${a.review_id}`, kv([
     ["Title", esc(a.title)], ["Authors", esc(a.authors)], ["Type", esc(a.kind)], ["Version", esc(a.version)],
@@ -1564,6 +1756,7 @@ async function reviewerDetails(pin, name) {
     ["Keywords", esc(c.keywords)],
     ["Your Reviewers list", c.in_list ? "yes" : "no"],
     ["Reviews here", theirs.map((r) => `${esc(paperNo(r))} <span class="muted small">· review ${esc(r.review_id)} · ${esc(r.status_raw)}</span>`).join("<br>")],
+    ["Track record", trackHtml(j.track)],
     ["Automatic invitations", queued.map((s) => esc(s.paper_number)).join(", ")],
     ["Your memos", Object.entries(memos).filter(([k]) => k.endsWith(`|${pin}`)).map(([k, m]) => {
       const pid = k.slice(0, -pin.length - 1);
@@ -1572,6 +1765,15 @@ async function reviewerDetails(pin, name) {
     `${mails.length ? `<button id="dCopy">Copy e-mail</button>` : ""}<button class="primary" id="dClose">Close</button>`);
   if ($("dCopy")) $("dCopy").onclick = () => navigator.clipboard.writeText(mails.join(", ")).then(() => { $("dCopy").textContent = "Copied"; });
   closeOnly();
+}
+// What Docket has seen of a reviewer's requests (history.rs), newest first.
+function trackHtml(t) {
+  if (!t || !t.requests) return `<span class="muted small">Nothing seen yet: Docket remembers the review requests it reads from now on.</span>`;
+  const late = (x) => x.days_late === null || x.days_late === undefined ? "" : x.days_late > 0 ? ` · <span class="overdue">${x.days_late} day${x.days_late === 1 ? "" : "s"} late</span>` : " · on time";
+  const rows = t.items.slice(0, 12).map((x) => `${esc(x.journal)} ${esc(x.paper_id)}${x.version ? `.${esc(x.version)}` : ""} <span class="muted small">· ${esc(x.state.toLowerCase())}${x.date ? ` ${esc(shortDate(x.date))}` : ""}${late(x)}${x.reminders ? ` · reminded ${x.reminders}×` : ""}${x.recommendation ? ` · ${esc(x.recommendation)}` : ""}</span>`);
+  const more = t.items.length > 12 ? `<div class="muted small">and ${t.items.length - 12} more</div>` : "";
+  const turn = t.avg_days_to_review !== null && t.avg_days_to_review !== undefined ? ` · ${Math.round(t.avg_days_to_review)} days from agreeing to reviewing on average` : "";
+  return `<strong>${esc(t.summary)}</strong><span class="muted small">${turn}${t.extended ? ` · ${t.extended} deadline${t.extended === 1 ? "" : "s"} extended` : ""}</span><br>${rows.join("<br>")}${more}`;
 }
 async function paperDetails(pid) {
   const p = papers.find((x) => x.id === pid);
@@ -1671,9 +1873,12 @@ async function loadAutoStatus() {
   if (seenRev === null) seenRev = autoStatus.reviews_rev;
   else if (autoStatus.reviews_rev !== undefined && autoStatus.reviews_rev !== seenRev) {
     seenRev = autoStatus.reviews_rev;
-    if (!VIEW && mode === "editor") {
+    if (!VIEW && mode === "reviewer") {
       const j = await api("snapshot").catch(() => null);
-      if (j && j.reviews) { reviews = j.reviews; render(); }
+      if (j && j.assignments) { assignments = j.assignments; render(); }
+    } else if (!VIEW && mode === "editor") {
+      const j = await api("snapshot").catch(() => null);
+      if (j && j.reviews) { if (j.papers && j.papers.length) papers = j.papers; reviews = j.reviews; render(); }
     }
   }
   $("btnPending").textContent = `Site notes to approve (${autoStatus.pending})`;
@@ -1739,10 +1944,11 @@ async function autoForm(pid) {
   const ex = schedules.find((s) => s.journal === S.journal.code && s.paper_id === pid && s.state !== "done");
   // Starting values of a new schedule (Settings → Invitations).
   const D = { needed: 2, at_once: 3, no_answer_days: 7, attach: false, copy: false, ...(prefs().invite_defaults || {}) };
-  let cands, info, total = 0, matching = 0;
+  let cands, info, total = 0, matching = 0, track = {};
   try {
     const j = await api("candidates", { paper_id: pid }, "Reading the paper and your Reviewers list from PaperPlaza (large page, this can take a while)…");
     ({ candidates: cands, paper: info, total, matching } = j);
+    track = j.track || {};
   } catch (e) { say(e.message); return; }
   const version = p.number.split(".").pop();
   const onPaper = new Map(reviews.filter((r) => r.paper_id === pid && !r.from_submission && r.version === version).map((r) => [r.pin, r.state]));
@@ -1751,6 +1957,8 @@ async function autoForm(pid) {
   // person, their reviews oldest first); "available": PaperPlaza offers them again.
   const past = [];
   for (const r of info.past || []) {
+    // PaperPlaza's list also has the current version's reviewers: those are not "earlier".
+    if (!r.from_submission && Number(r.version) === Number(version)) continue;
     let x = past.find((y) => y.pin === r.pin);
     if (!x) past.push(x = { pin: r.pin, name: r.name, available: false, reviews: [] });
     x.available = x.available || r.available;
@@ -1917,6 +2125,7 @@ async function autoForm(pid) {
       return `<div class="li"><span class="badge" title="Recommendation score (0–100)">${c.score}</span><div class="grow">${esc(c.name)} <span class="muted small">(${c.title ? `${esc(c.title)}, ` : ""}${esc(c.pin)}) · ${esc(c.affiliation)}</span>
         ${c.in_list ? "" : `<span class="small" style="color:var(--warn)"> · not on your list</span>`}
         ${c.conflict ? `<div class="small err" style="margin:0">Possible conflict: ${esc(c.conflict)}</div>` : ""}
+        ${track[c.pin] ? `<div class="small muted" title="What Docket has seen of their review requests">With you: ${esc(track[c.pin])}</div>` : ""}
         ${c.reasons.map((r) => `<div class="small" style="color:var(--ok)">${esc(r)}</div>`).join("")}</div>
         ${why ? `<span class="muted small">${esc(why)}</span>` : `<button data-add="${esc(c.pin)}">Add</button>`}</div>`;
     }).join("") || `<div class="li muted small">No match.</div>`;
@@ -1930,6 +2139,7 @@ async function autoForm(pid) {
     try {
       const j = await api("candidates", { paper_id: pid, q: $("aSearch").value.trim(), min_pin: $("aMinPin").value.trim(), titles: $("aTitle").value.split(",").filter(Boolean) });
       ({ candidates: cands, total, matching } = j);
+      track = j.track || {};
       drawCands();
     } catch (e) { $("dErr").textContent = e.message; }
   }
@@ -2196,7 +2406,12 @@ async function settingsForm(tab, msg) {
       <div class="${NOTMAC ? "hidden" : ""}"><h3>Notifications</h3>
       <label class="inline"><input type="checkbox" id="sNInv" ${ck(c.notify.invitations)}> Automatic invitations</label>
       <label class="inline"><input type="checkbox" id="sNNotes" ${ck(c.notify.notes)}> Site notes sent or waiting for approval</label>
-      <label class="inline"><input type="checkbox" id="sNProb" ${ck(c.notify.problems)}> Problems</label></div>
+      <label class="inline"><input type="checkbox" id="sNProb" ${ck(c.notify.problems)}> Problems</label>
+      <label class="inline"><input type="checkbox" id="sNRec" ${ck(c.notify.received)}> A review came in</label>
+      <label class="inline"><input type="checkbox" id="sNLate" ${ck(c.notify.overdue)}> A review is past its due date</label>
+      <label class="inline"><input type="checkbox" id="sNReady" ${ck(c.notify.ready)}> All the reviews of a paper are in</label>
+      <label class="inline"><input type="checkbox" id="sNMine" ${ck(c.notify.mine)}> As a reviewer: a new request, a review due within 3 days or overdue</label>
+      <div class="muted small">For these, Docket reads the open list again at each check (Automation → check interval) while it is logged in: the journal's reviews as an editor, your review requests (in every journal if “All journals” is ticked) as a reviewer.</div></div>
       <h3>Table</h3>
       <div class="row"><label class="inline">Show at first <select id="sFilter" style="width:auto">${FILTERS.editor.map(([v, l]) => opt(v, c.table.filter || "open", l)).join("")}</select></label>
         <label class="inline"><input type="checkbox" id="sAll" ${ck(c.table.include_all)}> Papers with any status</label></div>`,
@@ -2283,7 +2498,8 @@ async function settingsForm(tab, msg) {
   const read = () => ({
     cfg: {
       ...(NATIVE ? { dock: $("sDock").value } : {}),
-      notify: { invitations: $("sNInv").checked, notes: $("sNNotes").checked, problems: $("sNProb").checked },
+      notify: { invitations: $("sNInv").checked, notes: $("sNNotes").checked, problems: $("sNProb").checked,
+        received: $("sNRec").checked, overdue: $("sNLate").checked, ready: $("sNReady").checked, mine: $("sNMine").checked },
       table: { filter: $("sFilter").value, include_all: $("sAll").checked },
       automation: { paused: $("sPaused").checked, every_minutes: num("sEvery"), hours: $("sHours").checked ? [num("sFrom"), num("sTo")] : null, weekdays_only: $("sWeek").checked },
       invite_defaults: { needed: num("iNeeded"), at_once: num("iAtOnce"), no_answer_days: $("iNoAns").checked ? num("iDays") : 0, attach: $("iAttach").checked, copy: $("iCopy").checked },
@@ -2511,7 +2727,7 @@ function deadlinesByDay() {
   const by = new Map();
   const add = (day, x) => { if (!day) return; if (!by.has(day)) by.set(day, []); by.get(day).push(x); };
   if (mode === "reviewer") {
-    if (calLayers.reviews) for (const a of assignments) if (a.due && isOpen(a)) add(a.due, { kind: "review", text: `${a.number} · your review`, about: a.title, over: a.overdue, aid: a.review_id });
+    if (calLayers.reviews) for (const a of assignments) if (a.due && isOpen(a)) add(a.due, { kind: "review", text: `${a.number} · your review`, about: a.title, over: a.overdue, aid: aKey(a) });
     return by;
   }
   if (calLayers.reviews) for (const r of reviews) {
@@ -2573,6 +2789,24 @@ function wireDayLinks(box) {
   for (const b of box.querySelectorAll("[data-cpid], [data-caid]")) b.onclick = (e) => { e.stopPropagation(); if (b.dataset.cpid) paperWindow(b.dataset.cpid); else if (b.dataset.caid) assignmentDetails(b.dataset.caid); };
 }
 
+// The deadlines of every journal read, as ~/Downloads/Docket deadlines.ics (ics.rs).
+async function wireIcs() {
+  const msg = (s, err) => { $("cIcsMsg").textContent = s; $("cIcsMsg").className = err ? "err small" : "muted small"; };
+  const about = (j) => `${j.count} deadline${j.count === 1 ? "" : "s"} from ${j.places} list${j.places === 1 ? "" : "s"} read`;
+  try { const j = await api("calendar_file"); $("cIcsAuto").checked = j.auto; msg(about(j)); } catch (e) { msg(e.message, true); }
+  $("cIcsAuto").onchange = async () => {
+    try { const j = await api("calendar_file", { auto: $("cIcsAuto").checked, write: $("cIcsAuto").checked }); msg(j.auto ? `${about(j)} · rewritten whenever a list is read` : about(j)); } catch (e) { msg(e.message, true); }
+  };
+  $("cIcs").onclick = async () => {
+    try {
+      const j = await api("calendar_file", { write: true });
+      $("cIcsMsg").innerHTML = `Saved ${esc(about(j))} as ${esc(j.name)} in Downloads · <button type="button" class="link" id="cIcsShow">Show in ${WIN ? "File Explorer" : "Finder"}</button>
+        <div class="muted">Open the file to add the deadlines to your calendar app (best into a calendar of their own). The events keep the same identifier from one file to the next, so an app that uses it updates them when you open a newer file rather than adding copies; check this the second time. Deadlines no longer open are left as they were.</div>`;
+      $("cIcsShow").onclick = () => api("calendar_file", { reveal: true }).catch((e) => msg(e.message, true));
+    } catch (e) { msg(e.message, true); }
+  };
+}
+
 // ---- A: the calendar window
 let calRedraw = null;
 function calendarWindow() { popOut("calendar", {}, "Calendar", [1180, 820], () => calendarForm()); }
@@ -2590,10 +2824,14 @@ async function calendarForm() {
     </div>
     <div id="cAccess"></div>
     <div class="cal-main"><div id="cGrid" class="cal-grid" tabindex="0"></div><div id="cDay" class="cal-day"></div></div>
-    <div class="muted small" style="margin-top:6px">Arrow keys: day and week · Page Up/Down or scrolling: month · T: today · Click a deadline to open its paper.</div>`,
+    <div class="muted small" style="margin-top:6px">Arrow keys: day and week · Page Up/Down or scrolling: month · T: today · Click a deadline to open its paper.</div>
+    <div class="row small" style="margin-top:8px"><button id="cIcs">Save the deadlines as a calendar file…</button>
+      <label class="inline"><input type="checkbox" id="cIcsAuto"> Keep it up to date</label></div>
+    <div id="cIcsMsg" class="muted small"></div>`,
     `<button id="dClose">Close</button>`);
   dlg.classList.add("wide");
   $("dClose").onclick = () => dlg.close();
+  wireIcs();
   for (const b of document.querySelectorAll("[data-layer]")) {
     b.checked = !!calLayers[b.dataset.layer];
     b.onchange = () => { calLayers[b.dataset.layer] = b.checked; saveLayers(); load(); };
@@ -2855,6 +3093,188 @@ function fillDecision(text, p, page, decision, signature) {
   };
   return text.replace(/%[a-z]+/g, (w) => (w in v ? v[w] : w));
 }
+// ------------------------------------------- revision check
+// The round before the paper's current version: { sub: "" or the earlier
+// submission's number, ver }, or null for a first version with no earlier submission.
+function previousRound(p) {
+  const v = Number(paperVersion(p));
+  if (v > 1) return { sub: "", ver: String(v - 1) };
+  const prev = reviews.filter((r) => r.paper_id === p.id && r.from_submission);
+  if (!prev.length) return null;
+  const sub = prev.map((r) => r.from_submission).sort().pop();
+  const ver = String(Math.max(...prev.filter((r) => r.from_submission === sub).map((r) => Number(r.version) || 0)));
+  return { sub, ver };
+}
+function revisionWindow(pid) {
+  const p = papers.find((x) => x.id === pid);
+  popOut("revision", { paper: pid }, `Revision check — ${p ? p.number : pid}`, [1300, 1000], () => revisionForm(pid));
+}
+// What the authors were asked (the previous round's decision and reviews)
+// next to what they sent (the current version's files, with their response).
+async function revisionForm(pid) {
+  const p = papers.find((x) => x.id === pid);
+  if (!p) return say(`Paper ${pid} is not loaded; reload the list in the main window.`);
+  const prev = previousRound(p);
+  if (!prev) return say(`${p.number} has no earlier version or submission to compare with.`);
+  const cur = paperVersion(p);
+  const was = prev.sub ? `previous submission ${prev.sub}, version ${prev.ver}` : `version ${prev.ver}`;
+  const olds = reviews.filter((r) => r.paper_id === pid && isDone(r) && (prev.sub ? r.from_submission === prev.sub : !r.from_submission) && r.version === prev.ver)
+    .sort((a, b) => Number(a.reviewer_no) - Number(b.reviewer_no));
+  const doneKey = `docket.revision.${pid}.${cur}`;
+  let done = {};
+  try { done = JSON.parse(localStorage.getItem(doneKey) || "{}"); } catch { /* none */ }
+  openDialog(`Revision check — ${p.number}`, `
+    <div class="note small">${esc(p.number)} — ${esc(p.title)}<br>Left: what the authors were asked after ${esc(was)} (the decision and the reviews). Right: what they sent with version ${esc(cur)}. Tick a review once you have checked that its points were answered (kept on this computer). Only read from PaperPlaza.</div>
+    <div class="cols">
+      <div class="rv-col"><h4>The decision on ${esc(was)}</h4><div id="rvDec" class="muted small">Reading the archive…</div>
+        <h4>The reviews of ${esc(was)} (${olds.length})</h4><div id="rvOld">${olds.length ? "" : `<div class="muted small">No submitted reviews listed for ${esc(was)}.</div>`}</div></div>
+      <div class="rv-col"><h4>Files of version ${esc(cur)}</h4><div id="rvFiles" class="muted small">Reading the paper's files…</div>
+        <div id="rvCover"></div>
+        <h4>Earlier files</h4><div id="rvOldFiles" class="muted small"></div></div>
+    </div>`, `<button class="primary" id="dClose">Close</button>`);
+  dlg.classList.add("wide");
+  closeOnly();
+  // The reviews, one after the other.
+  (async () => {
+    for (const r of olds) {
+      if (!$("rvOld")) return;
+      const id = r.review_id;
+      $("rvOld").insertAdjacentHTML("beforeend", `<div class="item${done[id] ? " rv-done" : ""}" id="rvo${esc(id)}"><div class="row"><strong>Reviewer ${esc(r.reviewer_no)}</strong>
+        <span class="muted small">${esc(r.reviewer)} · ${esc(r.recommendation || "no recommendation")}</span><span class="spacer"></span>
+        <label class="inline small"><input type="checkbox" data-rvdone="${esc(id)}" ${done[id] ? "checked" : ""}> Answered</label></div><div class="rvb muted small">Reading…</div></div>`);
+      const box = $("rvo" + id);
+      box.querySelector("[data-rvdone]").onchange = (e) => {
+        if (e.target.checked) done[id] = true; else delete done[id];
+        try { localStorage.setItem(doneKey, JSON.stringify(done)); } catch { /* not kept */ }
+        box.classList.toggle("rv-done", e.target.checked);
+      };
+      try {
+        const j = await api("review_text", { review_id: id });
+        const files = j.review.attachments || [];
+        box.querySelector(".rvb").outerHTML = (files.length ? fileButtons(files) : "") + (j.review.answers.length
+          ? j.review.answers.map((a) => `<div class="qa"><div class="q">${esc(a.question)}</div><div class="a">${esc(a.answer)}</div></div>`).join("")
+          : `<div class="muted small">The form is empty.</div>`);
+        wireFiles(box, files, { kind: "review", review_id: id });
+      } catch (e) { const b = box.querySelector(".rvb"); if (b) { b.className = "err small"; b.textContent = e.message; } }
+    }
+  })();
+  // The files: this version's first, the author's response on top.
+  const fileList = (files) => fileButtons(files.map((f) => ({ ...f, label: f.kind, about: [`version ${Number(f.version)}`, f.extension, f.size, f.when].filter(Boolean).join(" · ") })));
+  const rank = (f) => /response/i.test(f.kind) ? 0 : /manuscript/i.test(f.kind) ? 1 : 2;
+  const wire = (el, files) => { for (const b of el.querySelectorAll("[data-file]")) b.onclick = () => { const f = files[Number(b.dataset.file)]; openFile({ kind: "paper", paper_id: pid, command: f.command, label: `${f.kind} v${Number(f.version)}` }, f.kind.toLowerCase()); }; };
+  api("paper_files", { paper_id: pid }).then((j) => {
+    if (!$("rvFiles")) return;
+    const now = j.files.filter((f) => Number(f.version) === Number(cur)).sort((a, b) => rank(a) - rank(b));
+    const before = j.files.filter((f) => Number(f.version) !== Number(cur));
+    $("rvFiles").className = "";
+    $("rvFiles").innerHTML = now.length ? fileList(now) + (now.some((f) => /response/i.test(f.kind)) ? "" : `<div class="muted small">No “Author's response” file with this version: the answer may be in the manuscript or the cover note.</div>`)
+      : `<div class="muted small">PaperPlaza lists no files for version ${esc(cur)}.</div>`;
+    wire($("rvFiles"), now);
+    $("rvOldFiles").innerHTML = before.length ? fileList(before) : `<span>None${prev.sub ? ` here (the files of ${esc(prev.sub)} are on its own Files page)` : ""}.</span>`;
+    wire($("rvOldFiles"), before);
+  }, (e) => { if ($("rvFiles")) { $("rvFiles").className = "err small"; $("rvFiles").textContent = e.message; } });
+  // The decision letter and the authors' cover note, from the archives.
+  try {
+    const j = await api("archive", { paper_id: pid });
+    if (!$("rvDec")) return;
+    const field = (it, l) => { const f = it.fields.find(([k]) => k === l); return f ? f[1] : ""; };
+    const sec = j.sections.find((s) => prev.sub ? s.paper_id && s.paper_id.startsWith(prev.sub) : s.paper_id === pid) || { items: [] };
+    const dec = (sec.items || []).filter((it) => it.kind === "decision" && it.version === prev.ver).sort((a, b) => (a.stamp || "").localeCompare(b.stamp || "")).pop();
+    $("rvDec").className = "";
+    $("rvDec").innerHTML = sec.error ? `<div class="err small">${esc(sec.error)}</div>` : dec ? `
+      <div><strong>${esc(field(dec, "Publication decision") || "Decision")}</strong> <span class="muted small">· ${esc(dec.when)}</span></div>
+      ${field(dec, "Cover message").trim() ? `<details open><summary class="small">Letter to the authors</summary><pre>${esc(field(dec, "Cover message"))}</pre></details>` : ""}
+      ${field(dec, "Report").trim() ? `<details><summary class="small">Your report</summary><pre>${esc(field(dec, "Report"))}</pre></details>` : ""}
+      ${dec.error ? `<div class="err small">Not read: ${esc(dec.error)}</div>` : ""}`
+      : `<div class="muted small">No decision on ${esc(was)} in the archive.</div>`;
+    const own = j.sections.find((s) => s.paper_id === pid) || { items: [] };
+    const notes = (own.items || []).filter((it) => /^Author.s cover note/i.test(it.description) && it.version === cur);
+    $("rvCover").innerHTML = notes.map((it) => `<h4>${esc(it.description)}</h4>${it.fields.filter(([, v]) => v.trim()).map(([k, v]) => `<div class="muted small">${esc(k)}</div><pre>${esc(v)}</pre>`).join("")}${it.error ? `<div class="err small">Not read: ${esc(it.error)}</div>` : ""}`).join("");
+  } catch (e) { if ($("rvDec")) { $("rvDec").className = "err small"; $("rvDec").textContent = e.message; } }
+}
+
+// ------------------------------------------- past decisions and messages (Archive)
+function historyWindow(pid, focus = {}) {
+  const p = papers.find((x) => x.id === pid);
+  popOut("history", { paper: pid, sub: focus.sub || "", ver: focus.ver || "" }, `Past decisions and messages — ${p ? p.number : pid}`, [1100, 1000], () => historyForm(pid, focus));
+}
+const HIST_KINDS = { decision: "Decision sent", draft: "Draft decision", email: "E-mail", message: "Message", other: "" };
+const NOTE_FIELD = "Confidential note for Editorial staff use only";
+async function historyForm(pid, focus = {}, refresh = false) {
+  const p = papers.find((x) => x.id === pid);
+  if (!p) return say(`Paper ${pid} is not loaded; reload the list in the main window.`);
+  let j;
+  try { j = await api("archive", { paper_id: pid, refresh }, "Reading the paper's archive from PaperPlaza…"); } catch (e) { return say(e.message); }
+  const pinOf = (s) => ((s || "").match(/\((\d+)\)\s*$/) || [])[1] || "";
+  const show = { decision: true, draft: true, mail: true, other: true, full: false };
+  const fieldOf = (it, l) => { const f = it.fields.find(([k]) => k === l); return f ? f[1] : ""; };
+  const card = (it, sec) => {
+    const se = sec.se && pinOf(it.user) === sec.se;
+    const who = `${esc(it.user.replace(/\s*\(\d+\)\s*$/, ""))}${se ? ` <span class="badge">senior editor</span>` : ""}`;
+    // An e-mail's text is in its "Cover message"; a decision's is the letter to the authors.
+    const mail = it.kind === "email" || it.kind === "message";
+    const note = fieldOf(it, NOTE_FIELD), report = fieldOf(it, "Report");
+    const cover = mail ? "" : fieldOf(it, "Cover message"), msg = mail ? fieldOf(it, "Message") || fieldOf(it, "Cover message") : fieldOf(it, "Message");
+    const dec = fieldOf(it, "Publication decision");
+    const known = new Set([NOTE_FIELD, "Cover message", "Report", "Message", "Publication decision", "Subject"]);
+    const rest = it.fields.filter(([k, v]) => !known.has(k) && v.trim());
+    const block = (title, text, open) => text.trim() ? `<details ${open ? "open" : ""}><summary class="small">${title}</summary><pre>${esc(text)}</pre></details>` : "";
+    return `<div class="hitem ${it.kind === "decision" ? "final" : ""}" data-hkind="${it.kind}">
+      <div class="hhead"><strong>${esc(it.kind === "draft" ? it.description.replace(/^Publication decision draft/, "Draft decision") : HIST_KINDS[it.kind] || it.description)}</strong><span class="muted small">${esc(it.when)} · ${who}</span></div>
+      ${it.kind === "email" || it.kind === "message" ? `<div class="small">${esc(it.description)}</div>` : ""}
+      ${dec ? `<div>${esc(dec)}</div>` : ""}
+      ${note.trim() ? `<div class="hnote" title="Confidential note for editorial staff">${esc(note)}</div>` : ""}
+      ${block("Letter to the authors", cover, show.full)}${block("Report", report, show.full)}
+      ${block("Text", msg, true)}
+      ${rest.length ? kv(rest.map(([k, v]) => [k, `<span style="white-space:pre-wrap">${esc(v)}</span>`])) : ""}
+      ${it.error ? `<div class="err small">Not read: ${esc(it.error)}</div>` : ""}</div>`;
+  };
+  const sections = j.sections.map((sec) => {
+    const sp = papers.find((x) => x.id === sec.paper_id);
+    return { ...sec, own: sec.paper_id === pid, se: pinOf(sp ? sp.editor : "") };
+  });
+  // Earlier submissions first, then the paper's versions, each oldest first.
+  const ordered = [...sections.filter((x) => !x.own), ...sections.filter((x) => x.own)];
+  const draw = () => {
+    let h = "";
+    for (const sec of ordered) {
+      const label = sec.own ? `Submission ${sec.paper_id}` : `Previous submission ${sec.paper_id}`;
+      if (sec.error) { h += `<div class="hver" data-hsec="${esc(sec.paper_id)}">${esc(label)}</div><div class="muted small">${esc(sec.error)}</div>`; continue; }
+      const items = [...sec.items].sort((a, b) => (a.stamp || "").localeCompare(b.stamp || "") || Number(a.id) - Number(b.id));
+      const vers = [...new Set(items.map((it) => it.version))].sort((a, b) => Number(a) - Number(b));
+      if (!items.length) h += `<div class="hver" data-hsec="${esc(sec.paper_id)}">${esc(label)}</div><div class="muted small">Nothing in its archive.</div>`;
+      for (const v of vers) {
+        const its = items.filter((it) => it.version === v && (it.kind === "decision" ? show.decision : it.kind === "draft" ? show.draft : it.kind === "other" ? show.other : show.mail));
+        const final = items.filter((it) => it.version === v && it.kind === "decision").map((it) => fieldOf(it, "Publication decision")).filter(Boolean).pop();
+        h += `<div class="hver" data-hsec="${esc(sec.paper_id)}" data-hv="${esc(v)}">${esc(label)} · version ${esc(v)}${final ? ` <span class="muted small" style="font-weight:400">— ${esc(final)}</span>` : ""}</div>`;
+        h += its.length ? its.map((it) => card(it, sec)).join("") : `<div class="muted small">Nothing shown.</div>`;
+      }
+    }
+    $("hList").innerHTML = h;
+  };
+  dlg.classList.add("wide");
+  openDialog(`Past decisions and messages — ${p.number}`, `
+    <div class="note small">From the paper's <em>Archive</em> on PaperPlaza: the decisions sent to the authors, the draft decisions with the confidential notes exchanged with the senior editor, and the e-mails and messages sent through the site. Only read; nothing is changed.</div>
+    <div class="row" style="gap:14px; flex-wrap:wrap; margin:8px 0">
+      <label class="inline"><input type="checkbox" data-hshow="decision" checked> Decisions sent</label>
+      <label class="inline"><input type="checkbox" data-hshow="draft" checked> Draft decisions</label>
+      <label class="inline"><input type="checkbox" data-hshow="mail" checked> E-mails and messages</label>
+      <label class="inline"><input type="checkbox" data-hshow="other" checked> Other</label>
+      <label class="inline"><input type="checkbox" data-hshow="full"> Open the letters</label>
+    </div>
+    <div id="hList"></div>`,
+    `<button id="hAgain">Read again from PaperPlaza</button><button class="primary" id="dClose">Close</button>`);
+  dlg.classList.add("wide");
+  closeOnly();
+  for (const c of document.querySelectorAll("[data-hshow]")) c.onchange = () => { show[c.dataset.hshow] = c.checked; draw(); };
+  $("hAgain").onclick = () => historyForm(pid, focus, true);
+  draw();
+  // The version right-clicked, else the latest.
+  const heads = [...document.querySelectorAll("#hList .hver")];
+  const target = focus.sub ? heads.find((x) => x.dataset.hsec === focus.sub)
+    : focus.ver ? heads.find((x) => x.dataset.hsec === pid && x.dataset.hv === focus.ver) : heads[heads.length - 1];
+  if (target) target.scrollIntoView({ block: "start" });
+}
 function decisionWindow(pid) {
   const p = papers.find((x) => x.id === pid);
   popOut("decision", { paper: pid }, `Decision — ${p ? p.number : pid}`, [1320, 1000], () => decisionForm(pid));
@@ -3105,12 +3525,17 @@ async function bootView() {
     message: () => contactForm({ template: PARAMS.get("template") || undefined }),
     reviews: () => readReviews(ids),
     inspect: () => inspect(PARAMS.get("review")),
+    myhistory: () => myHistory(PARAMS.get("review")),
+    invite: () => invitationForm(PARAMS.get("review")),
+    write: () => writeForm(PARAMS.get("review")),
     paper: () => paperDetails(PARAMS.get("paper")),
     staff: () => staffForm(PARAMS.get("paper")),
     settings: () => settingsForm(PARAMS.get("tab") || ""),
     site: () => siteForm(PARAMS.get("kind"), ids),
     calendar: () => calendarForm(),
     decision: () => decisionForm(PARAMS.get("paper")),
+    history: () => historyForm(PARAMS.get("paper"), { sub: PARAMS.get("sub") || "", ver: PARAMS.get("ver") || "" }),
+    revision: () => revisionForm(PARAMS.get("paper")),
   }[VIEW];
   if (open) await open();
   if (!dlg.open) {

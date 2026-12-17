@@ -233,10 +233,83 @@ pub struct SharedReview {
     pub mine: bool,
 }
 
+/// One question of a review form, as the page shows it.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct FormField {
+    pub name: String,
+    /// "radio", "checkbox", "textarea", "text", "select" or "file".
+    pub kind: String,
+    /// The section it is in (from the page's hidden `_start<Section>` marks).
+    pub section: String,
+    pub label: String,
+    /// The rest of the question's text (limits, points to include, …).
+    pub help: String,
+    pub options: Vec<FormOption>,
+    /// The current value: the chosen option, "Yes"-like value of a ticked box, or the text.
+    pub value: String,
+    /// The message the page shows when it is left empty (None: optional).
+    pub required: Option<String>,
+    pub max_len: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// A review form (reviewform.pl), read generically: every journal and
+/// conference has its own questions.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ReviewForm {
+    pub review_id: String,
+    pub title: String,
+    /// "Submission number and version" as shown.
+    pub number: String,
+    pub fields: Vec<FormField>,
+    pub can_save: bool,
+    pub can_submit: bool,
+    /// "Send me a copy of the review by e-mail upon submission" is offered.
+    pub copy_box: Option<String>,
+}
+
+/// A review invitation to accept or decline (confirmreview.pl).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Invitation {
+    pub review_id: String,
+    pub number: String,
+    pub title: String,
+    pub authors: String,
+    pub kind: String,
+    pub requested_by: String,
+    pub deadline: String,
+    pub keywords: String,
+    pub abstract_text: String,
+    /// The Download command of the manuscript, if listed.
+    pub manuscript_cmd: String,
+}
+
+/// A conference where you review, from the site's Access page.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Conference {
+    /// "CDC 2026"
+    pub name: String,
+    /// The "Enter" command ("LoginAs_Reviewer_155").
+    pub command: String,
+    /// "Reviewer of submission 360, 428, …"
+    pub about: String,
+}
+
 /// One row of the Reviewer's workspace: a review requested from you.
 #[derive(Clone, Debug, Serialize)]
 pub struct Assignment {
+    /// The journal's code, or "conf:<ConfID>" for a conference.
     pub journal: String,
+    /// The conference's name ("CDC 2026"), or the journal's name for a row of
+    /// another site; empty for a journal of the site logged in.
+    pub venue: String,
+    /// The site the row comes from (host name), set when the list is read.
+    pub site: String,
     pub review_id: String,
     pub reviewer_no: String,
     pub requested_by: String,
@@ -435,6 +508,40 @@ mod tests {
         let groups: Vec<&str> = ["Prof.", "Dr.", "DR", "Dr..", "Mr.", "Herr.", "Ms.", "Miss", "Mrs.", "Dipl.", ""].iter().map(|t| title_group(t)).collect();
         assert_eq!(groups, ["prof", "dr", "dr", "dr", "mr", "mr", "ms", "ms", "mrs", "other", "none"]);
     }
+}
+
+/// A file on a submission's Files page (Submissions menu → Files).
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct PaperFile {
+    /// "02" as the page shows it.
+    pub version: String,
+    pub when: String,
+    /// "Manuscript file", "Author's response", "Supplementary material", …
+    pub kind: String,
+    pub extension: String,
+    pub size: String,
+    /// The Download command.
+    pub command: String,
+}
+
+/// One item of a paper's Archive (Submissions menu → Archive): a decision,
+/// a draft decision, an e-mail or message sent through the site, a cover note.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ArchiveItem {
+    pub id: String,
+    /// As shown ("August 7, 2026 13:27").
+    pub when: String,
+    /// Sortable: "2026-08-07 13:27" (empty if it could not be read).
+    pub stamp: String,
+    pub version: String,
+    pub description: String,
+    pub user: String,
+    /// "decision", "draft", "email", "message" or "other".
+    pub kind: &'static str,
+    /// The item's own fields (label, text), as on its details window.
+    pub fields: Vec<(String, String)>,
+    /// Why its details could not be read.
+    pub error: String,
 }
 
 /// A paper's Publication Decision page (Submissions menu → Decision).

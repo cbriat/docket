@@ -462,6 +462,10 @@ pub enum Notice {
     Invitations,
     Notes,
     Problems,
+    Received,
+    Overdue,
+    Ready,
+    Mine,
 }
 
 /// A macOS notification, so changes are seen without the window open.
@@ -474,6 +478,10 @@ pub(crate) fn notify(kind: Notice, subtitle: &str, text: &str) {
         Notice::Invitations => n.invitations,
         Notice::Notes => n.notes,
         Notice::Problems => n.problems,
+        Notice::Received => n.received,
+        Notice::Overdue => n.overdue,
+        Notice::Ready => n.ready,
+        Notice::Mine => n.mine,
     };
     if !on {
         return;

@@ -20,11 +20,14 @@ your own account, on the same pages you use in the browser.
 - **Message the senior editor** of a paper through its *Contact* page.
 - **Cancel** many review requests, or **extend** many deadlines, in one go.
 - **Find reviewers**: your Reviewers list ranked against the paper's
-  keywords, title and abstract, with possible conflicts of interest flagged.
+  keywords, title and abstract, with possible conflicts of interest flagged
+  and each reviewer's track record with you.
   You can also search the whole PIN database.
 - **Invite** reviewers right away, or set up **automatic invitations** that
   invite the next name whenever someone declines or does not answer, until
   enough reviewers have accepted.
+- **Revision check**: the previous round's decision letter and reviews next to
+  the authors' response and the revised manuscript.
 - **Decision drafts**: the reviews of the current version side by side, a
   suggested decision and PaperPlaza letter, your own report and letter
   templates, saved as a draft on PaperPlaza and, if you wish, e-mailed to the
@@ -33,13 +36,17 @@ your own account, on the same pages you use in the browser.
   and overdue reminders, sent automatically or after your approval.
 - **Calendar** (⇧⌘K): review and decision deadlines next to your own
   events from the Calendar app, a date picker that shows them wherever you
-  choose a date, and a calendar beside messages to look up and insert dates.
+  choose a date, a calendar beside messages to look up and insert dates, and
+  the deadlines as a calendar file (.ics) for any calendar app.
 - **Settings** (⌘,): automation pause, check interval and sending hours,
   open at login, notifications, defaults, and an activity log of everything
   Docket sent by itself.
 - **Read reviews and PDFs**: the manuscript, the reviews with their
   attachments, and, as a reviewer, the other reviews of papers you reviewed.
-- **Reviewer role**: the reviews requested from you, in any journal.
+- **Reviewer role**: the reviews requested from you, in one journal or in all
+  journals and conferences; accept or decline invitations and write, save and
+  submit reviews on the journal's own form; each paper's history and
+  notifications for your deadlines.
 - **Menu-bar icon** with a summary and the everyday commands, and native
   menus for everything else.
 - **Viewer mode** for trying Docket safely: nothing is ever sent.
@@ -175,8 +182,27 @@ attachments, its details, the reviewer's details, and message, extend or
 cancel (applied to the whole selection if the row is part of it). *Reviewer
 details…* (also on queued names) shows the reviewer's entry in the PIN
 database: title, name, PIN, affiliation, e-mail addresses, keywords, whether
-they are on your Reviewers list, their reviews in the table, the automatic
-invitations that list them and your memos about them.
+they are on your Reviewers list, their reviews in the table, their track
+record, the automatic invitations that list them and your memos about them.
+
+The **track record** is what Docket has seen of that reviewer's requests on
+the site, in every journal and also for papers no longer in your workspace:
+requests, reviews received, declined and canceled, how many came after the
+due date and by how much, the time from agreeing to reviewing, reminders per
+review and extended deadlines, then each request. Docket remembers every
+review request it reads from the time you install this version (tick *Papers
+with any status* once to take in older papers too); PaperPlaza drops a
+review's due date once it is received, so lateness is known for reviews Docket
+saw while they were open. *Find reviewers* shows the same summary under each
+name ("With you: …").
+
+**Notifications** (macOS; Settings → General): when a review comes in, when an
+open review passes its due date (again after an extension), and when all the
+reviews of a paper's current version are in. For these, Docket reads the open
+journal's list again at each check (Settings → Automation; the reviews of
+papers with an open review, plus new or changed papers) while it is logged in
+as an editor, and the table updates by itself. What is already the case the
+first time Docket looks is not announced; each event is announced once.
 
 *Add a memo…* (right-click a review or a queued name) keeps a note for yourself
 about that reviewer on that paper, e.g. "said they will submit by Friday". It
@@ -354,6 +380,33 @@ Docket reads the page again to check the draft was saved. It never executes the
 decision (*Execute the decision and notify the authors* stays on PaperPlaza).
 Closing the window with changes not saved asks first.
 
+### Past decisions and messages
+
+Right-click a paper → *Past decisions and messages…* (or right-click the row
+of an earlier version or previous submission) to read the paper's *Archive*
+on PaperPlaza: for each version, oldest first, the draft decisions with the
+confidential notes exchanged with the senior editor, the decision sent to the
+authors with its letter and report, and the e-mails and messages sent through
+the site (the senior editor's assignment, your messages to reviewers). The
+earlier submissions a resubmitted paper comes from are included (opened with
+PaperPlaza's *Go to* box, so they need not be in the list). Checkboxes filter by kind; *Open the
+letters* unfolds every letter. Docket only reads the archive: it never adds,
+changes or deletes an archive item.
+
+### Revision check
+
+Right-click a revised or resubmitted paper → *Revision check…* puts what the
+authors were asked next to what they sent. On the left: the decision on the
+previous version (or on the earlier submission), with the letter to the
+authors and your report, from the paper's archive, then each review of that
+round in full, with its attachments. On the right: the files of the current
+version from the paper's *Files* page, the *Author's response* first, then
+the manuscript and any supplementary material, and below them the earlier
+versions' files; each opens in its own window, so you can read the response
+beside the reviews. Tick *Answered* on a review once you have checked that its
+points were dealt with (kept on this computer). Nothing is changed on
+PaperPlaza: Docket only opens the Files page and its download links.
+
 ### Site notes: thanks, confirmation requests, reminders
 
 Settings → Automation sends PaperPlaza's own notes, from its *Reminders and
@@ -412,7 +465,12 @@ opens a month view: weeks start on Monday, with week numbers. Each day shows
 the review deadlines (open reviews of the current versions; in the reviewer
 role, the reviews due from you), the decision deadlines and your own events.
 The list beside it details the chosen day; click a deadline to open its
-paper. Arrow keys move by day and week, Page Up/Down or scrolling by month,
+paper. *Save the deadlines as a calendar file…* (below the month) writes
+`Docket deadlines.ics` to Downloads, with the deadlines of every journal and
+role whose list Docket has read, for any calendar app; *Keep it up to date*
+writes it again whenever a list is read. Each deadline keeps the same
+identifier from one file to the next, so a calendar app that uses it updates
+the event when you open a newer file rather than adding a copy. Arrow keys move by day and week, Page Up/Down or scrolling by month,
 T goes back to today. The boxes at the top choose what is shown.
 
 Your own events come from the Calendar app (every account set up there:
@@ -436,7 +494,8 @@ Docket → *Settings…* ⌘, (or the menu-bar icon, or *Settings* in the browse
 
 - **General**: Dock icon; open Docket at login in the menu bar (Docket.app
   only; it then logs in with the saved password); which notifications to
-  show (invitations, site notes, problems); how the table opens.
+  show (invitations, site notes, problems, reviews received, overdue, papers
+  ready for a decision, your own reviews as a reviewer); how the table opens.
 - **Automation**: pause everything automatic; check every 15, 30 or 60
   minutes; send only between set hours and/or on weekdays (what is held back
   goes at the next allowed check); site notes (above).
@@ -468,9 +527,49 @@ each start). All of this is allowed in viewer mode.
 ### Reviewer role
 
 The reviews requested from you in a journal (current ones, or all past
-ones), with requester, status, due date and your recommendation. Right-click
-a row for its details, the paper's files, the other reviews, an e-mail to
-the editor, or to copy the paper number. This view is read-only.
+ones), with requester, status, due date and your recommendation. *All
+journals* lists them from every journal on your Access page (TAC, L-CSS,
+TCST, …), each journal read in turn, with its name on each row; journals
+where you have no reviewer workspace are skipped. Right-click a row for its
+details, the paper's files, the other reviews, *History of this paper…*, an
+e-mail to the editor, or to copy the paper number. Actions on a row of another
+journal open that journal's workspace and come back to yours.
+
+*History of this paper…* lists your requests for every version of the paper
+and, for the versions you reviewed, what PaperPlaza's *Inspect the reviews*
+shows: the other reviews and the decisions. PaperPlaza shows a version's
+reviews and decision only once your own review of it is in, so for a revised
+paper you are reviewing again it shows the earlier rounds.
+
+*All journals and conferences* also reads the conferences where your Access
+page shows "Reviewer of submission …" (CDC, ACC, …); their rows can be listed
+and their deadlines followed, not yet answered or reviewed from Docket. It
+covers the other sites too (IFAC, PaperCept): Docket logs in there by itself
+with the login and password you saved when you last logged in to that site
+(*Remember the password*), reads their journals and conferences the same way,
+and labels each row with its journal. A site without a saved password is
+named above the table and left out. Actions on a row of another site use that
+site's login.
+
+**Answering an invitation** (journals): right-click a requested review →
+*Accept or decline…* shows the paper (title, authors, abstract, the
+manuscript) and the deadline, with an optional cover note; Docket answers on
+PaperPlaza's own page after you confirm, then checks the workspace shows the
+review as confirmed (or declined).
+
+**Writing a review** (journals): right-click a review you accepted → *Write the
+review…* opens the journal's own review form, read from PaperPlaza, since each
+journal asks its own questions: recommendation, other questions, comments to
+the editors and to the authors with their length limits, an attachment. The
+required questions are marked. *Save on PaperPlaza* keeps a draft there that
+you can change later (Docket checks the saved form shows your text); *Submit…*
+asks you to confirm, then sends it for good and checks that PaperPlaza lists
+the review as submitted. What you type is also kept on this computer until the
+review is submitted, so a closed window or an expired session loses nothing.
+
+Notifications (macOS, Settings → General): a new review request, a review of
+yours due within three days, and one overdue. Your review deadlines also go
+into the calendar file (see Calendar).
 
 ### Menu bar, Dock and menus (app)
 
@@ -548,6 +647,9 @@ automation on one of them (Settings → Automation), or both will send.
 | Decision templates | `~/Library/Application Support/Docket/decision_templates.json` |
 | Automatic invitations | `~/Library/Application Support/Docket/schedules.json` |
 | Your memos on reviews | `~/Library/Application Support/Docket/memos.json` |
+| Review requests seen (track records) | `~/Library/Application Support/Docket/history.json` |
+| Notifications already shown | `~/Library/Application Support/Docket/alerts.json` |
+| Deadlines for the calendar file | `~/Library/Application Support/Docket/deadlines.json` (the file itself: `~/Downloads/Docket deadlines.ics`) |
 | Site notes: settings, what was sent, notes waiting for approval | `~/Library/Application Support/Docket/notes.json` |
 | Activity log (what Docket sent by itself) | `~/Library/Application Support/Docket/activity.json` |
 | Open at login | `~/Library/LaunchAgents/local.docket.Docket.login.plist` |

@@ -115,6 +115,56 @@ impl Form {
         }
     }
 
+    /// Choose `value` in the radio group `name` (the others are cleared).
+    pub fn choose(&mut self, name: &str, value: &str) -> bool {
+        if !self.controls.iter().any(|c| c.name == name && c.kind == Kind::Radio && c.value == value && !c.disabled) {
+            return false;
+        }
+        for c in self.controls.iter_mut().filter(|c| c.name == name && c.kind == Kind::Radio) {
+            c.checked = c.value == value;
+        }
+        true
+    }
+
+    /// Clear every radio button of the group `name`.
+    pub fn clear_choice(&mut self, name: &str) {
+        for c in self.controls.iter_mut().filter(|c| c.name == name && c.kind == Kind::Radio) {
+            c.checked = false;
+        }
+    }
+
+    /// Set a checkbox's value and tick it (what the site's scripts do with FieldList).
+    pub fn set_checkbox_value(&mut self, name: &str, value: &str) -> bool {
+        match self.controls.iter_mut().find(|c| c.name == name && c.kind == Kind::Checkbox) {
+            Some(c) => {
+                c.value = value.to_string();
+                c.checked = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The names between the hidden `_start` and `_end` inputs, a repeated
+    /// name once (the review form's `getfieldlist()`).
+    pub fn field_list(&self) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        let mut inside = false;
+        for c in &self.controls {
+            if c.name == "_start" {
+                inside = true;
+                continue;
+            }
+            if c.name == "_end" {
+                break;
+            }
+            if inside && out.last() != Some(&c.name.as_str()) {
+                out.push(&c.name);
+            }
+        }
+        out.join(",")
+    }
+
     pub fn attach(&mut self, field: &str, filename: &str, bytes: Vec<u8>) {
         self.attachments.push((field.to_string(), filename.to_string(), bytes));
     }
@@ -199,6 +249,7 @@ fn to_crlf(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
 }
 
+#[derive(Clone)]
 pub struct Page {
     pub url: String,
     pub html: String,
