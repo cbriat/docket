@@ -204,7 +204,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
   <select id="hdrSite" class="hidden" style="width:auto" title="Site: switch without logging out"></select>
   <select id="hdrJournal" class="hidden" title="Journal"></select>
   <select id="hdrRole" class="hidden" title="Role"></select>
-  <button id="btnReload" class="hidden">Reload from PaperPlaza</button>
+  <button id="btnReload" class="hidden" title="Read the list again from the site (⌘R)">Refresh</button>
   <button id="btnCal" title="Calendar (⇧⌘K)">Calendar</button>
   <button id="btnSettings" title="Settings">Settings</button>
   <button id="btnLogout" class="hidden" title="Log out of every site">Disconnect</button>
@@ -331,14 +331,28 @@ $("busy").addEventListener("cancel", (e) => e.preventDefault());
 $("busy").addEventListener("keydown", (e) => { if (e.key === "Escape") e.preventDefault(); });
 window.addEventListener("beforeunload", (e) => { if (busyCount || (window.unsavedChanges && window.unsavedChanges())) e.preventDefault(); });
 
+// Requests the page makes by itself (no message): Docket answers one at a time,
+// so one that waits means Docket is busy, perhaps with its own background work.
+const QUIET = new Set(["ping", "page_seen", "automation_status", "progress"]);
 async function api(name, data = {}, busyMsg) {
   if (busyMsg) setBusy(true, busyMsg);
+  let late = false;
+  const slow = busyMsg || QUIET.has(name) ? null : setTimeout(() => { late = true; setBusy(true, "Docket is finishing a task (it may be its automatic invitations, site notes or checks)…"); }, 600);
   try {
     const r = await fetch("/api/" + name, { method: "POST", headers: { "Content-Type": "application/json", "X-Docket-Token": TOKEN }, body: JSON.stringify(data) });
     const j = await r.json();
     if (!j.ok) throw new Error(j.error || "request failed");
     return j;
-  } finally { if (busyMsg) setBusy(false); }
+  } finally {
+    clearTimeout(slow);
+    if (late) setBusy(false);
+    if (busyMsg) setBusy(false);
+  }
+}
+// One busy message over several steps (connect, open the journal and role, read the list).
+async function busyWhile(msg, run) {
+  setBusy(true, msg);
+  try { return await run(); } finally { setBusy(false); }
 }
 
 // In the app (its own windows), the page talks to the window manager; in a
@@ -502,6 +516,9 @@ function passwordFor(host) {
 $("hdrSite").onchange = () => switchSite($("hdrSite").value);
 async function switchSite(host) {
   if (!host) { renderHeader(); return openSettings("accounts"); }
+  return busyWhile("Switching site…", () => switchSiteNow(host));
+}
+async function switchSiteNow(host) {
   const x = (S.sites || []).find((y) => y.host === host) || { name: host };
   try {
     const r = await api("switch_site", { site: host }, `Opening ${x.name}…`);
@@ -514,6 +531,11 @@ async function switchSite(host) {
     S = r;
     papers = []; reviews = []; assignments = []; selected.clear(); updateBar();
     stopProgress();
+    // Nothing of the site left behind stays on screen while the new one opens.
+    $("tableWrap").innerHTML = `<div class="card muted">Opening ${esc(x.name)}…</div>`;
+    $("counts").textContent = "";
+    showWarnings([]);
+    $("siteStatus").classList.add("hidden");
     renderHeader();
     await afterLogin(true);
   } catch (e) { say(e.message); renderHeader(); }
@@ -590,6 +612,9 @@ function showLogin() {
 
 // Connect to every site in use; sites with no saved password ask for one.
 async function connect(opts) {
+  return busyWhile("Connecting…", () => connectNow(opts));
+}
+async function connectNow(opts) {
   const r = await api("connect", opts, "Connecting…");
   const was = S.logged_in;
   S = r;
@@ -642,12 +667,15 @@ const venueOf = (a) => a.venue || journalName(a.journal);
 const aReq = (a) => ({ review_id: a.review_id, journal: a.journal, site: a.site || "" });
 
 async function afterLogin(fromCache) {
+  return busyWhile("Opening your workspace…", () => openWorkspace(fromCache));
+}
+async function openWorkspace(fromCache) {
   if (prefs().table) $("includeAll").checked = !!prefs().table.include_all;
   // The journal last used on this site, or the only one there is.
   const only = (S.journals || []).length === 1 ? S.journals[0].code : "";
   const code = S.saved_journal && (S.journals || []).some((j) => j.code === S.saved_journal) ? S.saved_journal : only;
   if (!S.journal && code) {
-    try { S = await api("journal", { code }, "Opening " + code.toUpperCase() + "…"); } catch (e) { /* fall through to the picker */ }
+    try { S = await api("journal", { code }, "Opening " + journalName(code) + "…"); } catch (e) { /* fall through to the picker */ }
   }
   if (S.journal && !S.role) {
     const roles = S.roles || [];
@@ -685,7 +713,7 @@ $("btnPick").onclick = async () => {
 
 // When the list shown was read (set when it comes from another tab's reading).
 let asOf = "";
-const asOfNote = () => asOf ? ` · as read at ${asOf} (Reload from PaperPlaza to update)` : "";
+const asOfNote = () => asOf ? ` · as read at ${asOf} (Refresh to update)` : "";
 
 // fromCache: the list already read, if it is the one asked for; refresh: also
 // read again the other sites of "All sites" (otherwise their last reading is kept).
@@ -696,6 +724,13 @@ async function load(fromCache, refresh) {
     const scope = reviewer ? scopeNow() : "journal";
     $("scope").value = scope;
     const here = siteName();
+    // Nothing on screen yet: say the list is coming rather than look empty.
+    if (!papers.length && !assignments.length) {
+      $("tableWrap").innerHTML = `<div class="card muted">Reading the list from ${esc(here)}…</div>`;
+      $("counts").textContent = "";
+      showWarnings([]);
+      show("vMain");
+    }
     let j = fromCache === true ? await api("load", { include_all, scope, cached: true }) : null;
     if (!j || !j.cached) j = await api("load", { include_all, scope, refresh: !!refresh }, reviewer ? `Reading your review requests from ${scope === "journal" ? (S.journal ? S.journal.name : here) : `every journal and conference of ${here}`}…` : `Reading your papers and reviews from ${here}…`);
     asOf = j.cached ? j.as_of : "";
@@ -709,7 +744,15 @@ async function load(fromCache, refresh) {
     showWarnings(j.warnings);
     showSites(j);
     show("vMain"); render();
-  } catch (e) { say(e.message); }
+  } catch (e) {
+    // Said in the table itself, so the list of before never passes for this one.
+    assignments = []; papers = []; reviews = [];
+    show("vMain");
+    $("counts").textContent = "";
+    $("tableWrap").innerHTML = `<div class="card err">Could not read the list from ${esc(siteName())}${S.journal ? ` (${esc(S.journal.name)})` : ""}: ${esc(e.message)}
+      <div style="margin-top:8px"><button id="btnRetry">Try again</button></div></div>`;
+    $("btnRetry").onclick = () => load(false, true);
+  }
 }
 
 const siteName = () => ((S.sites || []).find((x) => x.host === S.site) || {}).name || "PaperPlaza";

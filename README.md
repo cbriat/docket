@@ -563,14 +563,17 @@ paper you are reviewing again it shows the earlier rounds.
 
 *This site* also reads the conferences where your Access page shows
 "Reviewer of submission …" (CDC, ACC, …); their rows can be listed and their
-deadlines followed, not yet answered or reviewed from Docket. *All sites*
+deadlines followed, not yet answered or reviewed from Docket. Each such
+conference is also in the journal menu, to open its list on its own. A
+conference workspace has no "Show all items": Docket leaves out its past and
+canceled reviews unless *Past reviews too* is ticked, as for the journals. *All sites*
 adds the other sites (IFAC, PaperCept): this site's rows show first, and the
 other sites are read at the same time in the background, each with its own
 login (connected with the others, or with the password saved for it), their
 rows joining the table as they come. A line
 above the table tells how far each site is. A site already read is not read
-again when you change the menu or come back to the list; *Reload from
-PaperPlaza* reads every site again, and the background check (Settings →
+again when you change the menu or come back to the list; *Refresh* reads
+every site again, and the background check (Settings →
 Automation) keeps them current. A site without a saved password is named
 above the table and left out. Actions on a row of another site use that
 site's login.
@@ -637,7 +640,7 @@ into the calendar file (see Calendar).
     and, for PDF windows, Open in Preview ⇧⌘P, Show in Finder ⇧⌘R, Save a
     Copy to Downloads ⇧⌘S.
   - View: status filter, papers with any status (or past reviews), collapse
-    or expand all papers, Find ⌘F, Reload from PaperPlaza ⌘R, zoom ⌘+ ⌘− ⌘0.
+    or expand all papers, Find ⌘F, Refresh ⌘R, zoom ⌘+ ⌘− ⌘0.
   - Journal: switch journal and role, log out or change site (or use the
     *Site* menu in the header to switch without logging out).
   - Reviews: message ⇧⌘M, extend, cancel or read the selected reviews;

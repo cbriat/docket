@@ -422,7 +422,7 @@ fn view_items(st: &MenuState) -> Items {
     v.extend([
         keyed(FIND, "Find…", true, cmd, Code::KeyF),
         sep(),
-        keyed(RELOAD, "Reload from PaperPlaza", st.mode != "", cmd, Code::KeyR),
+        keyed(RELOAD, "Refresh", st.mode != "", cmd, Code::KeyR),
         sep(),
         keyed(ZOOM_RESET, "Actual Size", true, cmd, Code::Digit0),
         keyed(ZOOM_IN, "Zoom In", true, cmd, Code::Equal),
@@ -663,7 +663,7 @@ impl Shell {
             item(format!("{PAGE}sched-run"), format!("Run Automatic Invitations Now{}…", count(st.active)), st.logged_in && st.active > 0),
             item(format!("{PAGE}remind-overdue"), format!("Remind Overdue Reviewers{}…", count(st.overdue)), act && st.overdue > 0),
             item(format!("{PAGE}nudge-unanswered"), format!("Nudge Unanswered Invitations{}…", count(st.unanswered)), act && st.unanswered > 0),
-            item(RELOAD, "Reload from PaperPlaza", st.mode != ""),
+            item(RELOAD, "Refresh", st.mode != ""),
             sep(),
             check(format!("{PAGE}pause-all"), "Pause All Automation", true, st.paused_all),
             item(format!("{PAGE}settings"), "Settings…", true),

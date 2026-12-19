@@ -327,6 +327,13 @@ impl Session {
     }
 
     pub fn enter_journal(&mut self, code: &str) -> Result<()> {
+        // A conference: its only role is its Reviewer's workspace, entered when read.
+        if let Some(c) = self.conferences.iter().find(|c| conf_code(c).eq_ignore_ascii_case(code)).cloned() {
+            self.roles = vec![Role { label: "Reviewer".to_string(), command: c.command.clone(), kind: RoleKind::Reviewer }];
+            self.journal = Some(conf_journal(&c));
+            self.role = None;
+            return Ok(());
+        }
         let j = self
             .journals
             .iter()
@@ -365,6 +372,10 @@ impl Session {
             .find(|r| r.command == command)
             .cloned()
             .ok_or_else(|| anyhow!("role {command} is not offered on the journal Access page"))?;
+        if self.in_conference() {
+            self.role = Some(role);
+            return Ok(());
+        }
         if !self.page.as_ref().is_some_and(|p| p.has_command(command)) {
             let j = self.journal.clone().context("no journal is open")?;
             self.enter_journal(&j.code)?;
@@ -545,6 +556,9 @@ impl Session {
         let (Some(j), Some(r)) = (self.journal.clone(), self.role.clone()) else { bail!("no workspace is open") };
         if r.kind != RoleKind::Reviewer {
             bail!("'{}' is not a reviewer workspace", r.label);
+        }
+        if let Some(c) = self.conferences.iter().find(|c| conf_code(c) == j.code).cloned() {
+            return self.load_conference(&c, include_all);
         }
         self.enter_journal(&j.code)?;
         self.enter_role(&r.command)?;
@@ -739,10 +753,21 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the open "journal" is a conference (see `conf_journal`).
+    pub fn in_conference(&self) -> bool {
+        self.journal.as_ref().is_some_and(|j| j.code.starts_with("conf:"))
+    }
+
+    /// The journal menu: the journals, then the conferences where you review.
+    pub fn menu(&self) -> Vec<Journal> {
+        self.journals.iter().cloned().chain(self.conferences.iter().map(conf_journal)).collect()
+    }
+
     /// The reviews requested from you by a conference (its Reviewer's
     /// workspace, entered from the site's Access page). Read only: the rows
-    /// carry no actions yet.
-    pub fn load_conference(&mut self, c: &Conference) -> Result<Vec<Assignment>> {
+    /// carry no actions yet. The workspace has no "Show all items": past and
+    /// canceled reviews are left out here unless `include_all`.
+    pub fn load_conference(&mut self, c: &Conference, include_all: bool) -> Result<Vec<Assignment>> {
         let access = self.access.clone().ok_or_else(|| anyhow!("not logged in"))?;
         if !access.has_command(&c.command) {
             bail!("the Access page offers no workspace for {}", c.name);
@@ -756,10 +781,14 @@ impl Session {
         if !next.form().is_some_and(|f| f.action.ends_with("/revspace.pl")) {
             bail!("“Enter” for {} opened '{}' instead of a reviewer workspace", c.name, next.title);
         }
-        let conf = next.hidden("ConfID").unwrap_or_default();
-        let out = parse_conference_assignments(&next, &format!("conf:{conf}"), &c.name);
+        let mut out = parse_conference_assignments(&next, &conf_code(c), &c.name);
+        if !include_all {
+            out.retain(|a| state_is_open(&a.state));
+        }
         // Out of the journal's workspace: the next action (or restore) enters it again.
-        self.role = None;
+        if !self.in_conference() {
+            self.role = None;
+        }
         self.page = Some(next);
         Ok(out)
     }
@@ -787,7 +816,7 @@ impl Session {
             }
         }
         for c in self.conferences.clone() {
-            match self.load_conference(&c) {
+            match self.load_conference(&c, include_all) {
                 Ok(list) => out.extend(list),
                 Err(e) if e.downcast_ref::<SessionExpired>().is_some() => return Err(e),
                 Err(e) => problems.push(format!("{}: {e:#}", c.name)),
@@ -1449,6 +1478,9 @@ impl Session {
         if r.kind != RoleKind::Reviewer {
             bail!("'{}' is not a reviewer workspace", r.label);
         }
+        if self.in_conference() {
+            bail!("Docket does not act on conference reviews yet: do this on PaperPlaza");
+        }
         self.enter_journal(&j.code)?;
         self.enter_role(&r.command)?;
         if self.current()?.has_command(cmd) {
@@ -2042,6 +2074,17 @@ pub fn parse_invitation(page: &Page) -> Invitation {
     }
     out.manuscript_cmd = page.commands().into_iter().map(|(_, c)| c).find(|c| c.starts_with("Download") && c.contains("_MS_")).unwrap_or_default();
     out
+}
+
+/// A conference's code in the journal menu and on its rows: "conf:<ConfID>"
+/// (the number of its "Enter" command, LoginAs_Reviewer_<ConfID>).
+pub fn conf_code(c: &Conference) -> String {
+    format!("conf:{}", c.command.rsplit('_').next().unwrap_or_default())
+}
+
+/// A conference as an entry of the journal menu.
+fn conf_journal(c: &Conference) -> Journal {
+    Journal { code: conf_code(c), name: c.name.clone(), description: format!("conference, {}", c.about), url: String::new() }
 }
 
 static CONF_ENTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^LoginAs_Reviewer_\d+$").unwrap());

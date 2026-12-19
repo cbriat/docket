@@ -623,9 +623,11 @@ impl App {
         self.people.clear();
         self.archives.clear();
         self.dates.clear();
-        self.last_check = None;
+        // The automation covers every site: a switch does not make it due. The
+        // background checks wait for the new site's list to be read once.
         self.last_count = None;
-        self.entered = None;
+        self.entered = Some(Instant::now());
+        self.last_watch = Some(Instant::now());
     }
 
     /// The other sites with a login, in the order of the site menu.
@@ -2238,7 +2240,7 @@ impl App {
                            "auto_login": cfg.auto_login, "prefs": prefs}),
             Some(s) => json!({
                 "logged_in": true, "site": site, "sites": sites, "login_id": s.login_id(), "has_saved_password": has_saved_password, "viewer": s.viewer(),
-                "journals": s.journals, "journal": s.journal, "roles": s.roles, "role": s.role,
+                "journals": s.menu(), "journal": s.journal, "roles": s.roles, "role": s.role,
                 "saved_journal": place.journal, "saved_role": place.role_label, "prefs": prefs,
             }),
         }
@@ -2560,6 +2562,31 @@ mod tests {
         assert!(!h["mine"].as_array().unwrap().is_empty() && h["inspection"].is_object(), "{h}");
         assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, "tac", "back after an action in another journal");
         assert!(app.api("my_history", json!({"review_id": other["review_id"], "journal": "nosuch"})).is_err());
+        // Without "Past reviews too", the conference's canceled reviews are left out.
+        let current = app.api("load", json!({"include_all": false, "scope": "site"})).unwrap();
+        assert!(current["assignments"].as_array().unwrap().iter().all(|a| !a["journal"].as_str().unwrap().starts_with("conf:")), "{}", current["assignments"]);
+        // A conference in the journal menu, opened on its own.
+        let code = format!("conf:{}", x("conferences.conf_id"));
+        let st = app.state();
+        let entry = st["journals"].as_array().unwrap().iter().find(|j| j["code"] == code.as_str()).cloned().expect("the conference is in the journal menu");
+        assert_eq!(entry["name"], x("conferences.first_name").as_str());
+        let st = app.api("journal", json!({"code": code})).unwrap();
+        assert_eq!((st["roles"].as_array().unwrap().len(), st["roles"][0]["kind"].as_str()), (1, Some("reviewer")));
+        app.api("role", json!({"command": st["roles"][0]["command"]})).unwrap();
+        let conf_all = app.api("load", json!({"include_all": true})).unwrap();
+        assert_eq!(conf_all["mode"], "reviewer");
+        let rows = conf_all["assignments"].as_array().unwrap();
+        assert_eq!(rows.len(), xn("conferences.rows"));
+        assert!(rows.iter().all(|a| a["journal"] == code.as_str() && a["venue"] == x("conferences.first_name").as_str()));
+        let h = app.api("my_history", json!({"review_id": rows[0]["review_id"], "journal": code})).unwrap();
+        assert!(!h["mine"].as_array().unwrap().is_empty() && h["inspection"].is_null(), "{h}");
+        let e = app.session.as_mut().unwrap().inspect_reviews(rows[0]["review_id"].as_str().unwrap()).unwrap_err().to_string();
+        assert!(e.contains("conference reviews"), "{e}");
+        let conf_now = app.api("load", json!({"include_all": false})).unwrap();
+        assert_eq!(conf_now["assignments"].as_array().unwrap().len(), xn("conferences.rows") - xn("conferences.canceled"));
+        assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, code, "still in the conference");
+        app.api("journal", json!({"code": "tac"})).unwrap();
+        app.api("role", json!({"command": "AccessReviewerspace"})).unwrap();
         // Another site where a login and password are saved (the replay answers it with the same pages).
         let mut conf = creds::load_config();
         conf.logins.insert("ifac-sms.org".into(), "someone@example.org".into());
@@ -2602,6 +2629,11 @@ mod tests {
         assert!(st["journal"].is_null(), "opened from its Access page");
         assert!(st["sites"].as_array().unwrap().iter().all(|x| x["open"] == (x["host"] != "controls.papercept.net")));
         assert!(app.reviews.is_empty() && app.assignments.is_empty());
+        // No background work right after a switch: it waits for the new list.
+        let checked = app.last_check;
+        assert!(app.entered.is_some() && app.last_watch.is_some());
+        app.tick();
+        assert_eq!(app.last_check, checked, "the automation did not run");
         let st = app.api("switch_site", json!({"site": "css.paperplaza.net"})).unwrap();
         assert_eq!((st["site"].as_str(), st["journal"]["code"].as_str(), st["role"]["kind"].as_str()), (Some("css.paperplaza.net"), Some("tac"), Some("reviewer")));
         let back = app.api("load", json!({"include_all": true, "scope": "all", "cached": true})).unwrap();
