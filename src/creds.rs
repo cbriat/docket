@@ -432,21 +432,131 @@ pub fn import_settings(doc: &serde_json::Value) -> Result<PathBuf> {
     Ok(backup)
 }
 
-/// The saved password; one saved under the old name is moved to the new one.
+#[cfg(any(target_os = "macos", test))]
+/// Where the passwords are kept: one secret per (service, account).
+trait Store {
+    /// `Err` when the system refused (the user denied Docket access).
+    fn get(&self, service: &str, account: &str) -> std::result::Result<Option<Vec<u8>>, String>;
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<()>;
+    fn delete(&self, service: &str, account: &str) -> bool;
+}
+
+#[cfg(any(target_os = "macos", test))]
+/// Account name of the single Keychain entry holding every password.
+const ALL: &str = "all sites";
+
+#[cfg(any(target_os = "macos", test))]
+/// Every saved password in one entry, so macOS asks once (not once per
+/// site), and read once per run. Entries of before (one per login, or under
+/// the old service name) are moved into it when first needed.
+enum Vault {
+    Unread,
+    /// Access refused: not asked again in this run unless a password is saved.
+    Refused,
+    Loaded { all: std::collections::BTreeMap<String, String>, looked_up: std::collections::BTreeSet<String> },
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Vault {
+    fn load(&mut self, store: &dyn Store, again: bool) -> Result<()> {
+        if matches!(self, Vault::Loaded { .. }) || (matches!(self, Vault::Refused) && !again) {
+            return Ok(());
+        }
+        match store.get(SERVICE, ALL) {
+            Ok(found) => {
+                let all = match found {
+                    Some(b) => serde_json::from_slice(&b).context("the Keychain entry “Docket / all sites” cannot be read")?,
+                    None => Default::default(),
+                };
+                *self = Vault::Loaded { all, looked_up: Default::default() };
+                Ok(())
+            }
+            Err(e) => {
+                *self = Vault::Refused;
+                anyhow::bail!("Docket may not read its passwords in the Keychain ({e})")
+            }
+        }
+    }
+
+    fn get(&mut self, store: &dyn Store, key: &str) -> Option<String> {
+        self.load(store, false).ok()?;
+        let Vault::Loaded { all, looked_up } = self else { return None };
+        if let Some(p) = all.get(key) {
+            return Some(p.clone());
+        }
+        // Saved before, in its own entry: moved into the single one.
+        if !looked_up.insert(key.to_string()) {
+            return None;
+        }
+        let old = [SERVICE, OLD_SERVICE].into_iter().find_map(|svc| store.get(svc, key).ok().flatten().and_then(|b| String::from_utf8(b).ok()).map(|p| (svc, p)));
+        let (_, p) = old?;
+        all.insert(key.to_string(), p.clone());
+        if store.set(SERVICE, ALL, &serde_json::to_vec(all).ok()?).is_ok() {
+            store.delete(SERVICE, key);
+            store.delete(OLD_SERVICE, key);
+        }
+        Some(p)
+    }
+
+    fn set(&mut self, store: &dyn Store, key: &str, password: &str) -> Result<()> {
+        self.load(store, true)?;
+        let Vault::Loaded { all, .. } = self else { unreachable!() };
+        all.insert(key.to_string(), password.to_string());
+        store.set(SERVICE, ALL, &serde_json::to_vec(all)?)?;
+        store.delete(SERVICE, key);
+        store.delete(OLD_SERVICE, key);
+        Ok(())
+    }
+
+    fn delete(&mut self, store: &dyn Store, key: &str) -> Result<()> {
+        self.load(store, true)?;
+        let Vault::Loaded { all, .. } = self else { unreachable!() };
+        if all.remove(key).is_some() {
+            store.set(SERVICE, ALL, &serde_json::to_vec(all)?)?;
+        }
+        store.delete(SERVICE, key);
+        store.delete(OLD_SERVICE, key);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Keychain;
+
+#[cfg(target_os = "macos")]
+impl Store for Keychain {
+    fn get(&self, service: &str, account: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+        const NOT_FOUND: i32 = -25300;
+        match security_framework::passwords::get_generic_password(service, account) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<()> {
+        security_framework::passwords::set_generic_password(service, account, secret)?;
+        Ok(())
+    }
+    fn delete(&self, service: &str, account: &str) -> bool {
+        security_framework::passwords::delete_generic_password(service, account).is_ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+static VAULT: std::sync::Mutex<Vault> = std::sync::Mutex::new(Vault::Unread);
+
+#[cfg(target_os = "macos")]
+fn vault() -> std::sync::MutexGuard<'static, Vault> {
+    VAULT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The saved password (macOS Keychain, entry “Docket / all sites”).
 #[cfg(target_os = "macos")]
 pub fn get_password(login_id: &str) -> Option<String> {
     if cfg!(test) {
         return None;
     }
-    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
-    if let Some(p) = get_generic_password(SERVICE, login_id).ok().and_then(|b| String::from_utf8(b).ok()) {
-        return Some(p);
-    }
-    let p = get_generic_password(OLD_SERVICE, login_id).ok().and_then(|b| String::from_utf8(b).ok())?;
-    if set_generic_password(SERVICE, login_id, p.as_bytes()).is_ok() {
-        let _ = delete_generic_password(OLD_SERVICE, login_id);
-    }
-    Some(p)
+    vault().get(&Keychain, login_id)
 }
 
 #[cfg(target_os = "macos")]
@@ -454,8 +564,7 @@ pub fn set_password(login_id: &str, password: &str) -> Result<()> {
     if cfg!(test) {
         return Ok(());
     }
-    security_framework::passwords::set_generic_password(SERVICE, login_id, password.as_bytes())?;
-    Ok(())
+    vault().set(&Keychain, login_id, password)
 }
 
 #[cfg(target_os = "macos")]
@@ -463,12 +572,7 @@ pub fn delete_password(login_id: &str) -> Result<()> {
     if cfg!(test) {
         return Ok(());
     }
-    let old = security_framework::passwords::delete_generic_password(OLD_SERVICE, login_id);
-    let new = security_framework::passwords::delete_generic_password(SERVICE, login_id);
-    if new.is_err() {
-        old?;
-    }
-    Ok(())
+    vault().delete(&Keychain, login_id)
 }
 
 /// On Windows: Windows Credential Manager ("Docket" entries); on Linux: the
@@ -529,6 +633,75 @@ pub(crate) fn folder_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store in memory; counts the reads (each may be a permission prompt on macOS).
+    #[derive(Default)]
+    struct Memory {
+        items: std::cell::RefCell<std::collections::BTreeMap<(String, String), Vec<u8>>>,
+        reads: std::cell::Cell<usize>,
+        refuse: std::cell::Cell<bool>,
+    }
+    impl Store for Memory {
+        fn get(&self, service: &str, account: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+            self.reads.set(self.reads.get() + 1);
+            if self.refuse.get() {
+                return Err("refused".into());
+            }
+            Ok(self.items.borrow().get(&(service.into(), account.into())).cloned())
+        }
+        fn set(&self, service: &str, account: &str, secret: &[u8]) -> Result<()> {
+            if self.refuse.get() {
+                anyhow::bail!("refused");
+            }
+            self.items.borrow_mut().insert((service.into(), account.into()), secret.to_vec());
+            Ok(())
+        }
+        fn delete(&self, service: &str, account: &str) -> bool {
+            self.items.borrow_mut().remove(&(service.into(), account.into())).is_some()
+        }
+    }
+
+    #[test]
+    fn one_entry_for_every_password() {
+        let m = Memory::default();
+        // Saved the old ways: one entry per login, one under the old name.
+        m.set(SERVICE, "jane@example.org", b"pw1").unwrap();
+        m.set(OLD_SERVICE, "jane@example.org @ ifac-sms.org", b"pw2").unwrap();
+        let mut v = Vault::Unread;
+        assert_eq!(v.get(&m, "jane@example.org").as_deref(), Some("pw1"));
+        assert_eq!(v.get(&m, "jane@example.org @ ifac-sms.org").as_deref(), Some("pw2"));
+        assert_eq!(m.items.borrow().len(), 1, "moved into the single entry");
+        v.set(&m, "jane@example.org @ conf.papercept.net", "pw3").unwrap();
+        let before = m.reads.get();
+        for _ in 0..5 {
+            assert!(v.get(&m, "jane@example.org").is_some() && v.get(&m, "nobody").is_none());
+        }
+        assert!(m.reads.get() <= before + 2, "read once per run (and old entries looked up once)");
+        // The next run: everything from one read.
+        let mut next = Vault::Unread;
+        let r = m.reads.get();
+        assert_eq!(next.get(&m, "jane@example.org @ conf.papercept.net").as_deref(), Some("pw3"));
+        assert_eq!(next.get(&m, "jane@example.org @ ifac-sms.org").as_deref(), Some("pw2"));
+        assert_eq!(m.reads.get(), r + 1);
+        next.delete(&m, "jane@example.org").unwrap();
+        assert!(Vault::Unread.get(&m, "jane@example.org").is_none());
+        assert_eq!(Vault::Unread.get(&m, "jane@example.org @ ifac-sms.org").as_deref(), Some("pw2"));
+    }
+
+    #[test]
+    fn refused_is_not_asked_again() {
+        let m = Memory::default();
+        m.set(SERVICE, ALL, br#"{"a":"x"}"#).unwrap();
+        m.refuse.set(true);
+        let mut v = Vault::Unread;
+        assert!(v.get(&m, "a").is_none() && v.get(&m, "a").is_none());
+        assert_eq!(m.reads.get(), 1, "one refusal, not one per request");
+        // Saving asks again; refused, it fails and nothing is lost.
+        assert!(v.set(&m, "b", "y").is_err());
+        m.refuse.set(false);
+        v.set(&m, "b", "y").unwrap();
+        assert_eq!((v.get(&m, "a").as_deref(), v.get(&m, "b").as_deref()), (Some("x"), Some("y")));
+    }
 
     #[test]
     fn login_item() {

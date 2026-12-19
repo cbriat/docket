@@ -66,20 +66,31 @@ your own account, on the same pages you use in the browser.
 ```sh
 git clone https://github.com/cbriat/docket.git
 cd docket
+scripts/make-signing-cert.sh                  # once: a certificate to sign Docket with
 scripts/build-app.sh                          # builds target/Docket.app
 ditto target/Docket.app /Applications/Docket.app
 ```
+
+`make-signing-cert.sh` creates a self-signed certificate, "Docket Code
+Signing", in your login keychain. Builds signed with it keep the same identity,
+so the Keychain's *Always Allow* stays valid after a rebuild. Without it the
+app is signed ad hoc, and macOS asks again after each rebuild. Keep the
+certificate (Keychain Access can export it to another Mac).
 
 Or download `Docket-<version>-macOS-arm64.zip` from the
 [Releases](https://github.com/cbriat/docket/releases) page (Apple silicon),
 unzip it and move Docket.app to Applications.
 
-The app is signed ad hoc (no Apple developer certificate), which is enough to
-run it on the Mac it was built on. On another Mac, macOS blocks it the first
-time: open it once, then go to System Settings → Privacy & Security and click
-*Open Anyway* (on macOS 14 and earlier, right-click → *Open* also works).
-After each rebuild or update, macOS asks once whether Docket may use the
-passwords saved in the Keychain; answer *Always Allow*.
+The app is not signed by an Apple developer certificate. On another Mac,
+macOS blocks it the first time: open it once, then go to System Settings →
+Privacy & Security and click *Open Anyway* (on macOS 14 and earlier,
+right-click → *Open* also works). The first time Docket needs your saved
+passwords, macOS asks whether Docket may use them; answer *Always Allow*. All
+the passwords are in one Keychain entry, so it asks once, not once per site.
+Releases from 0.5.1 on are signed with the same certificate, so the answer
+stays valid after an update. Passwords saved by an earlier version, one entry
+per site, are moved into the single entry when first used: macOS asks once
+more for each of them, that one time.
 
 ### Windows and Linux (beta)
 
@@ -134,7 +145,7 @@ Docket runs in two ways, with the same features and the same settings:
 The start screen lists the three sites (IEEE CSS PaperPlaza, IFAC,
 PaperCept). Tick the ones you use and give your login on each (PIN, login
 alias or e-mail, and the password, as on the site itself; each site has its
-own accounts). Passwords can be saved in the macOS Keychain, one per site.
+own accounts). Passwords can be saved in the macOS Keychain (one entry for every site).
 **Connect** logs in to every ticked site at once and opens the site, journal
 and role you used last (the journal and role are remembered per site). The
 same accounts are in Settings → Accounts & data, where each can be saved,
@@ -698,7 +709,7 @@ automation on one of them (Settings → Automation), or both will send.
 | Site notes: settings, what was sent, notes waiting for approval | `~/Library/Application Support/Docket/notes.json` |
 | Activity log (what Docket sent by itself) | `~/Library/Application Support/Docket/activity.json` |
 | Open at login | `~/Library/LaunchAgents/local.docket.Docket.login.plist` |
-| Passwords | macOS Keychain, service "Docket" |
+| Passwords | macOS Keychain, service "Docket", account "all sites" (all of them in one entry) |
 | Calendar events | read from the Calendar app when shown; not stored |
 | Downloaded PDFs | `~/Library/Caches/Docket/files` (emptied at each start) |
 

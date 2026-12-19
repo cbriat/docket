@@ -1746,7 +1746,7 @@ async function writeForm(id) {
   const fieldHtml = (x) => {
     const v = start[x.name] ?? "";
     const req = x.required ? ` <span class="err" title="Required">*</span>` : "";
-    const help = x.help ? `<div class="muted small" style="white-space:pre-wrap">${esc(x.help)}</div>` : "";
+    const help = x.help ? `<div class="muted small" style="white-space:pre-wrap; margin:2px 0 8px">${esc(x.help)}</div>` : "";
     if (x.kind === "radio") return `<fieldset class="rf"><legend><strong>${esc(x.label)}</strong>${req}</legend>${help}${x.options.map((o) =>
       `<label class="inline" style="display:block"><input type="radio" name="rf_${esc(x.name)}" value="${esc(o.value)}" ${o.value === v ? "checked" : ""}> ${o.value !== o.label ? `<strong>${esc(o.value)}</strong> ` : ""}${esc(o.label)}</label>`).join("")}
       ${x.required ? "" : `<button type="button" class="link small" data-clear="${esc(x.name)}">Clear</button>`}</fieldset>`;
