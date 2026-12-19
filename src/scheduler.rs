@@ -645,6 +645,7 @@ mod tests {
             authors: String::new(),
             title: "T".into(),
             download_cmd: String::new(),
+            tags: Vec::new(),
         };
         let mut st = Store::default();
         let q = |v: &[&str]| v.iter().map(|p| (p.to_string(), format!("R{p}"))).collect::<Vec<_>>();

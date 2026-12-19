@@ -14,7 +14,7 @@ const MIN_GAP: Duration = Duration::from_millis(400);
 /// Commands that only open or page through pages. In viewer mode no other
 /// command is sent.
 static VIEW_COMMANDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(Login|Logout|Access|Access_\d+_\d+|AccessReviewerspace|Workspace|Reviewers|Refresh|Reminders|SendThankYouNotesAll|SendRemindersAll|RequestConfirmationsAll|Next|Previous|First|Last|GoPage\d*|Reviews\d*|Details\d*|Inspect\d*|RequestReview|Search|ManageDecision|Log|Archive|Files|GoTo|SubmissionDetails\d*|CancelDetails|Download\w*|LoginAs_Reviewer_\d+)$").unwrap()
+    Regex::new(r"^(Login|Logout|Access|Access_\d+_\d+|AccessReviewerspace|Workspace|Reviewers|Refresh|Reminders|SendThankYouNotesAll|SendRemindersAll|RequestConfirmationsAll|Next|Previous|First|Last|GoPage\d*|Reviews\d*|Details\d*|Inspect\d*|RequestReview|Search|ManageDecision|Decision\d+|Log|Archive|Files|GoTo|SubmissionDetails\d*|CancelDetails|Download\w*|LoginAs_Reviewer_\d+)$").unwrap()
 });
 
 static ARCHIVE_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Archive|Open\d+)$").unwrap());
@@ -188,6 +188,14 @@ impl Http {
         .with_context(|| label.to_string())?;
         self.trace_request(label, &entries);
         Ok(resp)
+    }
+
+    /// An AJAX request that only shows something (a tag's box): allowed in viewer mode.
+    pub fn post_ajax_read(&mut self, url: &str, body: String, referer: &str) -> Result<String> {
+        let viewer = std::mem::replace(&mut self.viewer, false);
+        let out = self.post_ajax(url, body, "text/plain;charset=UTF-8", referer);
+        self.viewer = viewer;
+        out
     }
 
     /// A raw XMLHttpRequest-style POST, as the site's AJAX helpers send it.

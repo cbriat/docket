@@ -174,6 +174,7 @@ mod tests {
             authors: String::new(),
             title: String::new(),
             download_cmd: String::new(),
+            tags: Vec::new(),
         }
     }
 

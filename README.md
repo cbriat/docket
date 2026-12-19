@@ -97,7 +97,7 @@ Docket opens in your browser. The README.txt inside explains the rest.
   tab shows the list the open tab already read, without reading PaperPlaza
   again, and the older tab steps aside.
   *Open Docket at login* (Settings → General) adds it to Windows' startup
-  list; with automatic login on, it logs in by itself, so automatic
+  list; with automatic connection on, it connects by itself, so automatic
   invitations and site notes run in the background as on the Mac.
 - **Linux**: run `./docket/docket` and keep the terminal open while you work.
 
@@ -131,13 +131,20 @@ Docket runs in two ways, with the same features and the same settings:
   --no-browser` to only print the link). The same features open as dialogs
   in the page.
 
-Choose the site, then log in with your PIN or e-mail and your password for
-that site (each site has its own accounts). You can save the password in the
-macOS Keychain, separately for each site. Then pick the journal and the role
-(Associate Editor or Reviewer); both are remembered. Switch journal or role
-at any time with the two menus at the top of the window.
+The start screen lists the three sites (IEEE CSS PaperPlaza, IFAC,
+PaperCept). Tick the ones you use and give your login on each (PIN, login
+alias or e-mail, and the password, as on the site itself; each site has its
+own accounts). Passwords can be saved in the macOS Keychain, one per site.
+**Connect** logs in to every ticked site at once and opens the site, journal
+and role you used last (the journal and role are remembered per site). The
+same accounts are in Settings → Accounts & data, where each can be saved,
+tested (one login, then out) or have its password forgotten, and where
+*Connect automatically when Docket starts* skips the start screen. A site
+that could not connect is marked "not connected" in the Site menu; choosing
+it tries again, asking for the password if none is saved. *Disconnect* logs
+out of every site.
 
-**Viewer mode** (a checkbox on the login page) is for trying Docket safely.
+**Viewer mode** (a checkbox on the start screen) is for trying Docket safely.
 Only requests that open pages are sent to the site; anything that would send,
 cancel or change something is refused inside Docket before it reaches the
 site. A *Viewer mode* badge is shown while it is on.
@@ -210,6 +217,16 @@ shows in gray at the top of the row's right-click menu, a ✎ after the name
 shows there is one (point at it to read it), and the search box finds memo
 text. *Edit the memo…* changes or removes it. Memos stay on this computer
 (and in a settings export); they are never sent to PaperPlaza.
+
+**PaperPlaza's tags.** The tags you put on papers on the site (a coloured box
+with a short label) show after each paper's title. Right-click a paper →
+*Tags…* shows each tag with its memo and who can see it, and creates,
+changes or deletes tags on PaperPlaza: a label of at most 12 characters, a
+colour, an optional memo of at most 250 characters, always seen by you only
+("My eyes only"). Tags others can see are changed on the site itself. After
+saving, Docket reads the list again to check the change is there. Settings →
+General → Table → *Show PaperPlaza's tags on papers* hides them (and the menu
+item).
 
 *Refresh* under a paper's title (or right-click → *Refresh this paper*) reads
 only that paper's reviewers again from PaperPlaza, without reloading the whole
@@ -502,8 +519,10 @@ Docket → *Settings…* ⌘, (or the menu-bar icon, or *Settings* in the browse
 - **Invitations**: starting values of new automatic invitations.
 - **Messages**: signature and templates; Cc and options new messages start
   with; the calendar beside messages (on or off).
-- **Accounts & data**: logins and saved passwords, automatic login, viewer
-  mode at login, export or import the settings, open the settings folder.
+- **Accounts & data**: the sites you use, their logins and saved passwords
+  (save, test, forget), automatic connection, viewer mode, the
+  simultaneous-logins test, export or import the settings, open the settings
+  folder.
 - **Activity**: everything Docket sent or changed by itself (invitations,
   cancellations, site notes, problems), searchable, exportable to CSV.
 
@@ -527,10 +546,11 @@ each start). All of this is allowed in viewer mode.
 ### Reviewer role
 
 The reviews requested from you in a journal (current ones, or all past
-ones), with requester, status, due date and your recommendation. *All
-journals* lists them from every journal on your Access page (TAC, L-CSS,
-TCST, …), each journal read in turn, with its name on each row; journals
-where you have no reviewer workspace are skipped. Right-click a row for its
+ones), with requester, status, due date and your recommendation. The menu
+above the table chooses what is listed: *This journal*, *This site* (every
+journal on your Access page, TAC, L-CSS, TCST, …, and its conferences, each
+read in turn, with its name on each row; journals where you have no reviewer
+workspace are skipped), or *All sites*. Right-click a row for its
 details, the paper's files, the other reviews, *History of this paper…*, an
 e-mail to the editor, or to copy the paper number. Actions on a row of another
 journal open that journal's workspace and come back to yours.
@@ -541,15 +561,36 @@ shows: the other reviews and the decisions. PaperPlaza shows a version's
 reviews and decision only once your own review of it is in, so for a revised
 paper you are reviewing again it shows the earlier rounds.
 
-*All journals and conferences* also reads the conferences where your Access
-page shows "Reviewer of submission …" (CDC, ACC, …); their rows can be listed
-and their deadlines followed, not yet answered or reviewed from Docket. It
-covers the other sites too (IFAC, PaperCept): Docket logs in there by itself
-with the login and password you saved when you last logged in to that site
-(*Remember the password*), reads their journals and conferences the same way,
-and labels each row with its journal. A site without a saved password is
-named above the table and left out. Actions on a row of another site use that
+*This site* also reads the conferences where your Access page shows
+"Reviewer of submission …" (CDC, ACC, …); their rows can be listed and their
+deadlines followed, not yet answered or reviewed from Docket. *All sites*
+adds the other sites (IFAC, PaperCept): this site's rows show first, and the
+other sites are read at the same time in the background, each with its own
+login (connected with the others, or with the password saved for it), their
+rows joining the table as they come. A line
+above the table tells how far each site is. A site already read is not read
+again when you change the menu or come back to the list; *Reload from
+PaperPlaza* reads every site again, and the background check (Settings →
+Automation) keeps them current. A site without a saved password is named
+above the table and left out. Actions on a row of another site use that
 site's login.
+
+**Several sites at once.** The *Site* menu in the header switches between
+the connected sites at once: each keeps its login and the list last read
+there, so switching back shows it with the time it was read, and the first
+visit opens the journal and role you last used there. Automatic invitations
+and site notes run for every site, whichever is open in the window: at each
+check, each site with active schedules or site notes is handled with its own
+login (logged in with its saved password if it is not connected), then put
+back as it was. A site whose password is not saved is skipped and noted in
+the Activity log. *Run automatic invitations now* and *Send pending site
+notes* cover every site too.
+
+Settings → Accounts & data → *Test simultaneous logins* checks once whether
+the open site lets two logins of your account work at the same time: both
+log in in viewer mode, open their workspaces at once, and must each still see
+their own pages; the result and the time saved are shown. (Docket itself
+uses one login per site.)
 
 **Answering an invitation** (journals): right-click a requested review →
 *Accept or decline…* shows the paper (title, authors, abstract, the
@@ -597,7 +638,8 @@ into the calendar file (see Calendar).
     Copy to Downloads ⇧⌘S.
   - View: status filter, papers with any status (or past reviews), collapse
     or expand all papers, Find ⌘F, Reload from PaperPlaza ⌘R, zoom ⌘+ ⌘− ⌘0.
-  - Journal: switch journal and role, log out or change site.
+  - Journal: switch journal and role, log out or change site (or use the
+    *Site* menu in the header to switch without logging out).
   - Reviews: message ⇧⌘M, extend, cancel or read the selected reviews;
     select the overdue reviews or the unanswered invitations; remind or nudge
     them; send pending site notes; site notes settings; edit the templates.

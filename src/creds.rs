@@ -18,11 +18,18 @@ pub struct Config {
     /// Login per site: each site has its own accounts.
     #[serde(default)]
     pub logins: std::collections::BTreeMap<String, String>,
+    /// Sites with a login that Connect leaves out (Settings → Accounts).
+    #[serde(default)]
+    pub unused_sites: Vec<String>,
     /// Papers shown collapsed, per "site journal".
     #[serde(default)]
     pub folded: std::collections::BTreeMap<String, Vec<String>>,
     pub journal: Option<String>,
     pub role_label: Option<String>,
+    /// The journal and role last opened on each site (`journal` and
+    /// `role_label` are those of the last site, kept from before).
+    #[serde(default)]
+    pub places: std::collections::BTreeMap<String, Place>,
     /// Viewer mode was ticked at the last login.
     #[serde(default)]
     pub viewer: bool,
@@ -52,6 +59,14 @@ pub struct Config {
     /// Keep ~/Downloads/Docket deadlines.ics up to date whenever a list is read.
     #[serde(default)]
     pub calendar_file: bool,
+}
+
+/// A site's journal code and role label, as last opened there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    pub journal: Option<String>,
+    pub role_label: Option<String>,
 }
 
 /// When the automatic invitations and the site notes run.
@@ -163,11 +178,45 @@ pub struct TableDefaults {
     /// Status filter ("" for the first one).
     pub filter: String,
     pub include_all: bool,
+    /// Hide PaperPlaza's tags on the papers.
+    pub hide_tags: bool,
 }
 
 impl Config {
     pub fn login_for(&self, site: &str) -> Option<String> {
         self.logins.get(site).cloned().or_else(|| if site == crate::papercept::SITES[0].0 { self.login_id.clone() } else { None })
+    }
+
+    /// The journal and role last opened on `site`.
+    pub fn place_for(&self, site: &str) -> Place {
+        if let Some(p) = self.places.get(site) {
+            return p.clone();
+        }
+        let last = self.site.as_deref().unwrap_or(crate::papercept::SITES[0].0);
+        if last == site { Place { journal: self.journal.clone(), role_label: self.role_label.clone() } } else { Place::default() }
+    }
+
+    /// Remember the journal (and role, if any) opened on `site`.
+    pub fn set_place(&mut self, site: &str, journal: Option<String>, role_label: Option<String>) {
+        let base = self.place_for(site);
+        let p = self.places.entry(site.to_string()).or_insert(base);
+        if journal.is_some() {
+            p.journal = journal.clone();
+        }
+        p.role_label = role_label.clone();
+        if journal.is_some() {
+            self.journal = journal;
+        }
+        self.role_label = role_label;
+    }
+
+    /// The sites Connect logs in to, in the site menu's order, with their login.
+    pub fn used_sites(&self) -> Vec<(String, String)> {
+        crate::papercept::SITES
+            .iter()
+            .filter(|(h, _)| !self.unused_sites.iter().any(|u| u == h))
+            .filter_map(|(h, _)| self.login_for(h).filter(|l| !l.is_empty()).map(|l| (h.to_string(), l)))
+            .collect()
     }
 
     pub fn set_login(&mut self, site: &str, id: &str) {

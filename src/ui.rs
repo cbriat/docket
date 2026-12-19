@@ -13,8 +13,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
+use std::sync::mpsc;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -129,10 +130,129 @@ struct App {
     loaded: Option<(bool, bool, chrono::DateTime<chrono::Local>, Vec<String>)>,
     /// When the open journal's reviews were last read again for the alerts.
     last_watch: Option<Instant>,
-    /// The reviewer list last read covers every journal ("All journals").
-    everywhere: bool,
-    /// Logins on the other sites (IFAC, …), for the all-sites reviewer list.
-    others: HashMap<String, Session>,
+    /// What the reviewer list covers.
+    scope: Scope,
+    /// The other sites logged in to (switched away from, or read for "All
+    /// sites"), with what was shown there.
+    parked: HashMap<String, Parked>,
+    /// Each site's reviewer list (every journal and conference), as last read.
+    rows: HashMap<String, SiteRows>,
+    /// Sites being read in the background (their logins are away meanwhile).
+    reading: BTreeSet<String>,
+    /// Background reads report here.
+    done_tx: mpsc::Sender<SiteDone>,
+    done_rx: mpsc::Receiver<SiteDone>,
+    /// Raised at logout: reads started before then are dropped.
+    generation: u64,
+    /// Sites Connect could not log in to, with why.
+    failed: HashMap<String, String>,
+}
+
+/// What the reviewer list covers: the open journal, every journal and
+/// conference of the site, or those of every site with a saved password.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Scope {
+    #[default]
+    Journal,
+    Site,
+    All,
+}
+
+impl Scope {
+    fn parse(input: &Value) -> Scope {
+        match input.get("scope").and_then(Value::as_str) {
+            Some("site") => Scope::Site,
+            Some("all") => Scope::All,
+            Some(_) => Scope::Journal,
+            // Before the menu: the "All journals and conferences" box.
+            None if input.get("all_journals").and_then(Value::as_bool).unwrap_or(false) => Scope::All,
+            None => Scope::Journal,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Scope::Journal => "journal",
+            Scope::Site => "site",
+            Scope::All => "all",
+        }
+    }
+}
+
+/// A site set aside: its login (away while it is read in the background) and
+/// what its window showed, for switching back to it at once.
+#[derive(Default)]
+struct Parked {
+    session: Option<Session>,
+    papers: Vec<Paper>,
+    reviews: Vec<Review>,
+    assignments: Vec<Assignment>,
+    loaded: Option<(bool, bool, chrono::DateTime<chrono::Local>, Vec<String>)>,
+    scope: Scope,
+    unthanked: Option<[usize; 2]>,
+}
+
+/// One site's reviewer list as last read.
+struct SiteRows {
+    list: Vec<Assignment>,
+    include_all: bool,
+    at: chrono::DateTime<chrono::Local>,
+    warnings: Vec<String>,
+    /// The read failed (the list is the one before, if any).
+    failed: bool,
+}
+
+/// A background read of a site's reviewer list, done.
+struct SiteDone {
+    site: String,
+    generation: u64,
+    session: Option<Session>,
+    include_all: bool,
+    result: std::result::Result<(Vec<Assignment>, Vec<String>), String>,
+}
+
+/// The display name of a site ("IFAC").
+fn site_name(site: &str) -> String {
+    SITES.iter().find(|(h, _)| *h == site).map_or_else(|| site.to_string(), |(_, n)| n.to_string())
+}
+
+/// Read every journal's and conference's reviewer list of a site, logging
+/// in first when there is no login yet; then return to the journal and role
+/// that were open. Runs on its own thread.
+fn read_site(site: String, session: Option<Session>, new_login: Option<(Option<PathBuf>, bool, String, String)>, include_all: bool, generation: u64) -> SiteDone {
+    let mut session = session;
+    if session.is_none() {
+        if let Some((trace, viewer, login, pw)) = new_login {
+            let made = Session::new(trace, viewer).and_then(|s| s.for_site(&site)).and_then(|mut s| s.login(&login, &pw).map(|_| s));
+            match made {
+                Ok(s) => session = Some(s),
+                Err(e) => return SiteDone { site, generation, session: None, include_all, result: Err(format!("could not log in ({e:#})")) },
+            }
+        }
+    }
+    let Some(mut s) = session else {
+        return SiteDone { site, generation, session: None, include_all, result: Err("not logged in".into()) };
+    };
+    let (j, r) = (s.journal.clone(), s.role.clone());
+    let got = s.with_relogin(|x| x.load_assignments_everywhere(include_all));
+    let _ = s.with_relogin(|x| x.restore(j.clone(), r.clone()));
+    let result = match got {
+        Ok((list, problems)) => {
+            let names: HashMap<String, String> = s.journals.iter().map(|j| (j.code.clone(), j.name.trim().to_string())).collect();
+            let list = list
+                .into_iter()
+                .map(|mut a| {
+                    a.site = site.clone();
+                    if a.venue.is_empty() {
+                        a.venue = names.get(&a.journal).cloned().unwrap_or_else(|| a.journal.to_uppercase());
+                    }
+                    a
+                })
+                .collect();
+            Ok((list, problems))
+        }
+        Err(e) => Err(format!("{e:#}")),
+    };
+    SiteDone { site, generation, session: Some(s), include_all, result }
 }
 
 /// When an open Docket page last said it was there (it does so every minute).
@@ -174,6 +294,7 @@ struct PlanRequest {
 impl App {
     fn new(trace: Option<PathBuf>, token: String, port: u16) -> App {
         let _ = std::fs::remove_dir_all(creds::files_dir());
+        let (done_tx, done_rx) = mpsc::channel();
         App {
             trace,
             token,
@@ -198,8 +319,14 @@ impl App {
             entered: None,
             loaded: None,
             last_watch: None,
-            everywhere: false,
-            others: HashMap::new(),
+            scope: Scope::Journal,
+            parked: HashMap::new(),
+            rows: HashMap::new(),
+            reading: BTreeSet::new(),
+            done_tx,
+            done_rx,
+            generation: 0,
+            failed: HashMap::new(),
         }
     }
 
@@ -207,6 +334,7 @@ impl App {
     /// Automation), once a workspace is open, unless paused or outside the
     /// sending hours (then as soon as they allow it).
     fn tick(&mut self) {
+        self.drain();
         let Some(site) = self.session.as_ref().filter(|s| s.role.is_some()).map(|s| s.site().to_string()) else { return };
         if self.entered.is_some_and(|t| t.elapsed() < Duration::from_secs(120)) {
             return;
@@ -228,7 +356,10 @@ impl App {
         if !due || auto.may_send(chrono::Local::now().naive_local()).is_err() {
             return;
         }
-        let notes = Notes::load().is_on(&site);
+        // Every site's schedules and site notes, not only the open site's.
+        let _ = site;
+        let n = Notes::load();
+        let notes = n.any_on() && !n.journals.is_empty();
         if self.store.has_active() || notes {
             self.last_check = Some(Instant::now());
         }
@@ -238,6 +369,47 @@ impl App {
         if notes {
             let _ = self.run_notes(None);
         }
+    }
+
+    /// Run `op` with a site's login: the open one, one set aside, or a new
+    /// login with the password saved for that site (then kept aside).
+    fn with_site<T>(&mut self, site: &str, op: impl FnOnce(&mut Session) -> T) -> Result<T> {
+        if site == self.main_site() {
+            return Ok(op(self.session.as_mut().context("not logged in")?));
+        }
+        self.wait_for(site);
+        let mut session = match self.parked.get_mut(site).and_then(|p| p.session.take()) {
+            Some(s) => s,
+            None => {
+                let login = creds::load_config().login_for(site).unwrap_or_default();
+                let pw = Some(&login).filter(|l| !l.is_empty()).and_then(|l| saved_password(site, l))
+                    .with_context(|| format!("no password saved for {}", site_name(site)))?;
+                let viewer = self.session.as_ref().is_some_and(|s| s.viewer());
+                let mut s = Session::new(self.trace.clone(), viewer)?.for_site(site)?;
+                s.login(&login, &pw)?;
+                s
+            }
+        };
+        let out = op(&mut session);
+        self.parked.entry(site.to_string()).or_default().session = Some(session);
+        Ok(out)
+    }
+
+    /// The sites, open one first, among `sites` (others in the site menu's order).
+    fn in_order(&self, sites: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut want: Vec<String> = sites.into_iter().collect();
+        want.sort();
+        want.dedup();
+        let main = self.main_site();
+        let mut out: Vec<String> = want.iter().filter(|s| **s == main).cloned().collect();
+        out.extend(SITES.iter().map(|(h, _)| h.to_string()).filter(|h| *h != main && want.contains(h)));
+        out.extend(want.into_iter().filter(|s| !SITES.iter().any(|(h, _)| h == s) && *s != main));
+        out
+    }
+
+    /// A line of a report, named after its site when it is not the open one.
+    fn on_site(&self, site: &str, line: String) -> String {
+        if site == self.main_site() { line } else { format!("{}: {line}", site_name(site)) }
     }
 
     /// Read the site's thank-you list of the open journal (Associate Editor
@@ -253,13 +425,40 @@ impl App {
 
     /// Run the schedules, then return to the workspace the user was in and
     /// re-read the reviewers of the papers shown whose schedule did something.
+    /// Run the automatic invitations (`only`: one schedule, even paused) of
+    /// every site that has some, each with its own login.
     fn run_schedules(&mut self, only: Option<u64>) -> Result<Vec<String>> {
-        let session = self.session.as_mut().context("not logged in")?;
-        let (journal, role) = (session.journal.clone(), session.role.clone());
+        self.session.as_ref().context("not logged in")?;
         self.store = Store::load();
         let before = self.store.schedules.iter().map(|s| (s.id, fingerprint(s))).collect::<HashMap<_, _>>();
-        let report = scheduler::run(session, &mut self.store, only);
-        session.restore(journal, role)?;
+        let sites = self.in_order(
+            self.store.schedules.iter().filter(|s| only.map_or(s.state == State::Active, |id| s.id == id)).map(|s| s.site.clone()).filter(|s| !s.is_empty()),
+        );
+        let mut report = Vec::new();
+        for site in sites {
+            let got = self.with_site(&site, |session| {
+                let (journal, role) = (session.journal.clone(), session.role.clone());
+                let mut store = Store::load();
+                let lines = scheduler::run(session, &mut store, only);
+                let back = session.restore(journal, role);
+                (lines, back)
+            });
+            match got {
+                Ok((lines, back)) => {
+                    report.extend(lines.into_iter().map(|l| self.on_site(&site, l)));
+                    if let Err(e) = back {
+                        report.push(self.on_site(&site, format!("could not return to the workspace: {e:#}")));
+                    }
+                }
+                Err(e) => {
+                    let line = format!("automatic invitations not run: {e:#}");
+                    crate::activity::add(&site, "", "", "problem", "", &line, false);
+                    report.push(self.on_site(&site, line));
+                }
+            }
+        }
+        self.store = Store::load();
+        let session = self.session.as_ref().context("not logged in")?;
         let site = session.site().to_string();
         let here = session.journal.as_ref().map(|j| j.code.clone()).unwrap_or_default();
         let changed: Vec<String> = self
@@ -291,59 +490,273 @@ impl App {
 
     /// The login a reviewer row belongs to: this site's, or another site's.
     fn session_for(&mut self, site: &str) -> Result<&mut Session> {
-        let main = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
+        let main = self.main_site();
         if site.is_empty() || site == main {
             return self.session.as_mut().context("not logged in");
         }
-        self.others.get_mut(site).with_context(|| format!("not logged in to {site}; reload the list"))
+        if self.reading.contains(site) {
+            bail!("{} is still being read; try again in a moment", site_name(site));
+        }
+        self.parked.get_mut(site).and_then(|p| p.session.as_mut()).with_context(|| format!("not logged in to {}; reload the list", site_name(site)))
     }
 
-    /// Your review requests: in the open journal, or (`everywhere`) in every
-    /// journal and conference of this site and of the other sites where you
-    /// logged in before and saved the password (each logged in by itself).
-    fn read_mine(&mut self, include_all: bool, everywhere: bool, warnings: &mut Vec<String>) -> Result<Vec<Assignment>> {
+    fn main_site(&self) -> String {
+        self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default()
+    }
+
+    /// Log in to every site in use that is not connected yet, all at once.
+    /// The site used last (or the first that answers) becomes the open one,
+    /// the others are kept aside. Passwords come from `given` (saved when
+    /// `remember`) or from the Keychain; sites without one are returned in
+    /// `need_password`, failures in each site's `error`.
+    fn connect(&mut self, viewer: bool, given: &HashMap<String, String>, remember: bool) -> Result<Value> {
+        let mut cfg = creds::load_config();
+        let used = cfg.used_sites();
+        // A password given for a site not in use (the Site menu asked for it) counts too.
+        let mut todo_sites = used.clone();
+        for site in given.keys() {
+            if !todo_sites.iter().any(|(s, _)| s == site) {
+                if let Some(l) = cfg.login_for(site).filter(|l| !l.is_empty()) {
+                    todo_sites.push((site.clone(), l));
+                }
+            }
+        }
+        if todo_sites.is_empty() {
+            bail!("set up a login first (a site, your PIN or e-mail, and the password)");
+        }
+        let connected = |app: &App, site: &str| app.main_site() == site || app.parked.get(site).is_some_and(|p| p.session.is_some()) || app.reading.contains(site);
+        let (mut todo, mut missing) = (Vec::new(), Vec::new());
+        for (site, login) in todo_sites {
+            if connected(self, &site) {
+                continue;
+            }
+            let typed = given.get(&site).filter(|p| !p.is_empty()).cloned();
+            match typed.clone().or_else(|| saved_password(&site, &login)) {
+                Some(pw) => todo.push((site, login, pw, typed.is_some())),
+                None => missing.push(site),
+            }
+        }
+        let trace = self.trace.clone();
+        let done: Vec<(String, String, String, bool, Result<Session>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = todo
+                .into_iter()
+                .map(|(site, login, pw, typed)| {
+                    let trace = trace.clone();
+                    sc.spawn(move || {
+                        let r = Session::new(trace, viewer).and_then(|s| s.for_site(&site)).and_then(|mut s| s.login(&login, &pw).map(|_| s));
+                        (site, login, pw, typed, r)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("login thread")).collect()
+        });
+        let fresh = self.session.is_none();
+        let mut ok: Vec<(String, Session)> = Vec::new();
+        for (site, login, pw, typed, r) in done {
+            match r {
+                Ok(s) => {
+                    self.failed.remove(&site);
+                    if typed && remember {
+                        if let Err(e) = creds::set_password(&creds::account(&site, &login), &pw) {
+                            self.failed.insert(site.clone(), format!("logged in, but the password could not be saved: {e:#}"));
+                        }
+                    }
+                    ok.push((site, s));
+                }
+                Err(e) => {
+                    self.failed.insert(site, format!("{e:#}"));
+                }
+            }
+        }
+        if fresh {
+            // The site used last opens; otherwise the first in the menu's order.
+            let last = cfg.site.clone().unwrap_or_default();
+            let pick = ok.iter().position(|(s, _)| *s == last).or(if ok.is_empty() { None } else { Some(0) });
+            if let Some(i) = pick {
+                let (site, s) = ok.remove(i);
+                self.session = Some(s);
+                cfg.site = Some(site);
+                self.papers.clear();
+                self.reviews.clear();
+                self.assignments.clear();
+                self.loaded = None;
+                self.last_check = None;
+                self.unthanked = None;
+                self.last_count = None;
+                self.cands.clear();
+                self.people.clear();
+                self.archives.clear();
+                self.dates.clear();
+                self.plans.clear();
+            }
+        }
+        for (site, s) in ok {
+            self.parked.entry(site).or_default().session = Some(s);
+        }
+        cfg.viewer = viewer;
+        creds::save_config(&cfg)?;
+        if self.session.is_none() && missing.is_empty() {
+            let why: Vec<String> = self.failed.iter().map(|(s, e)| format!("{}: {e}", site_name(s))).collect();
+            bail!("could not connect ({})", why.join("; "));
+        }
+        let mut st = self.state();
+        st["need_password"] = json!(missing.iter().map(|s| json!({"host": s, "name": site_name(s)})).collect::<Vec<_>>());
+        Ok(st)
+    }
+
+    /// Set the open site aside with what it shows, to switch back to it at once.
+    fn park_current(&mut self) {
+        let Some(session) = self.session.take() else { return };
+        let site = session.site().to_string();
+        let p = Parked {
+            session: Some(session),
+            papers: std::mem::take(&mut self.papers),
+            reviews: std::mem::take(&mut self.reviews),
+            assignments: std::mem::take(&mut self.assignments),
+            loaded: self.loaded.take(),
+            scope: self.scope,
+            unthanked: self.unthanked.take(),
+        };
+        self.parked.insert(site, p);
+        self.plans.clear();
+        self.cands.clear();
+        self.people.clear();
+        self.archives.clear();
+        self.dates.clear();
+        self.last_check = None;
+        self.last_count = None;
+        self.entered = None;
+    }
+
+    /// The other sites with a login, in the order of the site menu.
+    fn other_sites(&self) -> Vec<(String, String)> {
+        let main = self.main_site();
+        let cfg = creds::load_config();
+        SITES.iter().filter(|(h, _)| *h != main).filter_map(|(h, _)| cfg.login_for(h).filter(|l| !l.is_empty()).map(|l| (h.to_string(), l))).collect()
+    }
+
+    /// Your review requests: in the open journal, in every journal and
+    /// conference of this site, or (`Scope::All`) also in those of the other
+    /// sites. The other sites are read in the background, all at once (their
+    /// rows join the list as they come, see `drain`); a site already read is
+    /// read again only with `refresh_others`.
+    fn read_mine(&mut self, include_all: bool, scope: Scope, refresh_others: bool, warnings: &mut Vec<String>) -> Result<Vec<Assignment>> {
         let session = self.session.as_mut().context("not logged in")?;
         let main = session.site().to_string();
-        let viewer = session.viewer();
-        let mut out = read_assignments(session, include_all, everywhere, warnings)?;
+        let mut out = read_assignments(session, include_all, scope != Scope::Journal, warnings)?;
         for a in out.iter_mut() {
             a.site = main.clone();
         }
-        if !everywhere {
+        if scope == Scope::Journal {
             return Ok(out);
         }
-        let logins = creds::load_config().logins;
-        for (site, login) in logins.iter().filter(|(s, l)| **s != main && !l.is_empty() && SITES.iter().any(|(h, _)| h == *s)) {
-            let name = SITES.iter().find(|(h, _)| h == site).map_or(site.as_str(), |(_, n)| n);
-            if !self.others.contains_key(site) {
-                let Some(pw) = saved_password(site, login) else {
-                    warnings.push(format!("{name}: no password saved for {login}, so its reviews are not listed (log in there once with “Remember the password”)"));
-                    continue;
-                };
-                let mut s = Session::new(self.trace.clone(), viewer)?.for_site(site)?;
-                if let Err(e) = s.login(login, &pw) {
-                    warnings.push(format!("{name}: could not log in ({e:#})"));
-                    continue;
-                }
-                self.others.insert(site.clone(), s);
-            }
-            let s = self.others.get_mut(site).context("no login")?;
-            match s.with_relogin(|x| x.load_assignments_everywhere(include_all)) {
-                Ok((list, problems)) => {
-                    let names: HashMap<String, String> = s.journals.iter().map(|j| (j.code.clone(), j.name.trim().to_string())).collect();
-                    warnings.extend(problems.into_iter().map(|p| format!("{name}: {p}")));
-                    out.extend(list.into_iter().map(|mut a| {
-                        a.site = site.clone();
-                        if a.venue.is_empty() {
-                            a.venue = names.get(&a.journal).cloned().unwrap_or_else(|| a.journal.to_uppercase());
-                        }
-                        a
-                    }));
-                }
-                Err(e) => warnings.push(format!("{name}: {e:#}")),
-            }
+        self.rows.insert(main.clone(), SiteRows { list: out.clone(), include_all, at: chrono::Local::now(), warnings: Vec::new(), failed: false });
+        if scope == Scope::All {
+            self.start_others(include_all, refresh_others, warnings);
+            out.extend(self.other_rows());
         }
         Ok(out)
+    }
+
+    /// Start reading the other sites that need it, each on its own thread.
+    fn start_others(&mut self, include_all: bool, refresh: bool, warnings: &mut Vec<String>) {
+        let viewer = self.session.as_ref().is_some_and(|s| s.viewer());
+        for (site, login) in self.other_sites() {
+            if self.reading.contains(&site) {
+                continue;
+            }
+            let known = self.rows.get(&site).is_some_and(|r| !r.failed && r.include_all == include_all);
+            if known && !refresh {
+                continue;
+            }
+            let session = self.parked.get_mut(&site).and_then(|p| p.session.take());
+            let new_login = if session.is_some() {
+                None
+            } else if let Some(pw) = saved_password(&site, &login) {
+                Some((self.trace.clone(), viewer, login.clone(), pw))
+            } else {
+                warnings.push(format!("{}: no password saved for {login}, so its reviews are not listed (log in there once with “Remember the password”)", site_name(&site)));
+                continue;
+            };
+            self.reading.insert(site.clone());
+            let (tx, generation) = (self.done_tx.clone(), self.generation);
+            std::thread::spawn(move || {
+                let _ = tx.send(read_site(site, session, new_login, include_all, generation));
+            });
+        }
+    }
+
+    /// The other sites' rows as last read.
+    fn other_rows(&self) -> Vec<Assignment> {
+        self.other_sites().iter().filter_map(|(site, _)| self.rows.get(site)).flat_map(|r| r.list.clone()).collect()
+    }
+
+    /// Take in the background reads that are done; true if there were any.
+    fn drain(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(d) = self.done_rx.try_recv() {
+            self.merge(d);
+            any = true;
+        }
+        if any {
+            self.after_merge();
+        }
+        any
+    }
+
+    /// Wait (at most three minutes) for a site being read in the background.
+    fn wait_for(&mut self, site: &str) {
+        let until = Instant::now() + Duration::from_secs(180);
+        while self.reading.contains(site) {
+            match self.done_rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(d) => self.merge(d),
+                Err(_) => break,
+            }
+        }
+        self.after_merge();
+    }
+
+    fn merge(&mut self, d: SiteDone) {
+        if d.generation != self.generation {
+            // Read before a logout.
+            if let Some(mut s) = d.session {
+                s.logout();
+            }
+            return;
+        }
+        self.reading.remove(&d.site);
+        if let Some(mut s) = d.session {
+            if d.site == self.main_site() || self.parked.get(&d.site).is_some_and(|p| p.session.is_some()) {
+                // Logged in there again meanwhile.
+                s.logout();
+            } else {
+                self.parked.entry(d.site.clone()).or_default().session = Some(s);
+            }
+        }
+        let name = site_name(&d.site);
+        let at = chrono::Local::now();
+        let rows = match d.result {
+            Ok((list, problems)) => SiteRows { list, include_all: d.include_all, at, warnings: problems.into_iter().map(|p| format!("{name}: {p}")).collect(), failed: false },
+            Err(e) => {
+                let list = self.rows.remove(&d.site).map(|r| r.list).unwrap_or_default();
+                SiteRows { list, include_all: d.include_all, at, warnings: vec![format!("{name}: {e}")], failed: true }
+            }
+        };
+        self.rows.insert(d.site, rows);
+    }
+
+    /// After background reads: the list shown, when it covers every site.
+    fn after_merge(&mut self) {
+        let reviewer = self.session.as_ref().and_then(|s| s.role.as_ref()).is_some_and(|r| r.kind == RoleKind::Reviewer);
+        if !reviewer || self.scope != Scope::All || self.loaded.is_none() {
+            return;
+        }
+        let main = self.main_site();
+        let mut list: Vec<Assignment> = self.assignments.iter().filter(|a| a.site == main).cloned().collect();
+        list.extend(self.other_rows());
+        self.assignments = list;
+        self.reviews_rev += 1;
+        self.after_read();
     }
 
     /// Read the open journal's list again (editor role), for the alerts: the
@@ -354,7 +767,8 @@ impl App {
         if session.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer) {
             let include_all = self.loaded.as_ref().is_some_and(|l| l.0 && l.1);
             let mut warnings = Vec::new();
-            self.assignments = self.read_mine(include_all, self.everywhere, &mut warnings)?;
+            let scope = self.scope;
+            self.assignments = self.read_mine(include_all, scope, true, &mut warnings)?;
             self.reviews_rev += 1;
             self.loaded = Some((include_all, true, chrono::Local::now(), warnings));
             self.after_read();
@@ -410,7 +824,7 @@ impl App {
             let mut d = crate::ics::Deadlines::load();
             let at = |a: &Assignment| if a.site.is_empty() { site.clone() } else { a.site.clone() };
             let mut places: Vec<(String, String)> = vec![(site.clone(), j.code.clone())];
-            if self.everywhere {
+            if self.scope != Scope::Journal {
                 // Every journal of the sites read: those with no request of yours drop out.
                 let mut read: Vec<String> = vec![site.clone()];
                 for a in &self.assignments {
@@ -462,12 +876,38 @@ impl App {
 
     /// Check the site notes (sending those approved, with `approved`), then
     /// return to the workspace the user was in.
+    /// Check (and send) the site notes of every site where they are on, each
+    /// with its own login; `approved`: send those pending notes.
     fn run_notes(&mut self, approved: Option<&[String]>) -> Result<Vec<String>> {
-        let session = self.session.as_mut().context("not logged in")?;
-        let (journal, role) = (session.journal.clone(), session.role.clone());
-        let mut n = Notes::load();
-        let report = crate::notes::run(session, &mut n, approved);
-        session.restore(journal, role)?;
+        self.session.as_ref().context("not logged in")?;
+        let n = Notes::load();
+        let sites = match approved {
+            Some(keys) => self.in_order(n.pending.iter().filter(|p| keys.contains(&p.key)).map(|p| p.site.clone())),
+            None => self.in_order(n.journals.iter().map(|p| p.site.clone())),
+        };
+        let mut report = Vec::new();
+        for site in sites {
+            let got = self.with_site(&site, |session| {
+                let (journal, role) = (session.journal.clone(), session.role.clone());
+                let mut n = Notes::load();
+                let lines = crate::notes::run(session, &mut n, approved);
+                let back = session.restore(journal, role);
+                (lines, back)
+            });
+            match got {
+                Ok((lines, back)) => {
+                    report.extend(lines.into_iter().map(|l| self.on_site(&site, l)));
+                    if let Err(e) = back {
+                        report.push(self.on_site(&site, format!("could not return to the workspace: {e:#}")));
+                    }
+                }
+                Err(e) => {
+                    let line = format!("site notes not checked: {e:#}");
+                    crate::activity::add(&site, "", "", "problem", "", &line, false);
+                    report.push(self.on_site(&site, line));
+                }
+            }
+        }
         self.count_unthanked();
         Ok(report)
     }
@@ -588,7 +1028,22 @@ impl App {
     /// The list as the page shows it (answer to "load").
     fn listing(&self, reviewer: bool, warnings: &[String]) -> Value {
         if reviewer {
-            return json!({"mode": "reviewer", "assignments": self.assignments, "warnings": warnings});
+            // "All sites": how far each other site is, and its problems once read.
+            let mut warnings = warnings.to_vec();
+            let mut sites = Vec::new();
+            if self.scope == Scope::All {
+                for (site, _) in self.other_sites() {
+                    let reading = self.reading.contains(&site);
+                    let r = self.rows.get(&site);
+                    if let Some(r) = r.filter(|_| !reading) {
+                        warnings.extend(r.warnings.iter().cloned());
+                    }
+                    sites.push(json!({"site": site, "name": site_name(&site), "reading": reading,
+                                      "count": r.map(|r| r.list.len()), "at": r.map(|r| r.at.format("%H:%M").to_string()), "failed": r.is_some_and(|r| r.failed)}));
+                }
+            }
+            return json!({"mode": "reviewer", "assignments": self.assignments, "warnings": warnings, "scope": self.scope.name(),
+                          "sites": sites, "pending": !self.reading.is_empty()});
         }
         let folded = creds::load_config().folded.get(&self.fold_key()).cloned().unwrap_or_default();
         json!({"mode": "editor", "papers": self.papers, "reviews": self.reviews, "warnings": warnings, "folded": folded, "unthanked": self.unthanked})
@@ -629,10 +1084,20 @@ impl App {
                         warning = Some(format!("Logged in, but the password could not be saved: {e:#}"));
                     }
                 }
-                self.session = Some(session);
-                for (_, mut o) in self.others.drain() {
+                // The site open before stays logged in beside (Site menu); a login
+                // on the same site replaces the one before.
+                if let Some(mut old) = self.session.take() {
+                    if old.site() == site {
+                        old.logout();
+                    } else {
+                        self.session = Some(old);
+                        self.park_current();
+                    }
+                }
+                if let Some(mut o) = self.parked.remove(&site).and_then(|p| p.session) {
                     o.logout();
                 }
+                self.session = Some(session);
                 self.papers.clear();
                 self.loaded = None;
                 self.reviews.clear();
@@ -649,11 +1114,117 @@ impl App {
                 }
                 Ok(st)
             }
+            "switch_site" => {
+                let site = s("site");
+                if !SITES.iter().any(|(h, _)| *h == site) {
+                    bail!("unknown site {site}");
+                }
+                if self.session.is_none() {
+                    bail!("not logged in");
+                }
+                if self.main_site() == site {
+                    return Ok(self.state());
+                }
+                self.wait_for(&site);
+                if !self.parked.get(&site).is_some_and(|p| p.session.is_some()) {
+                    let login = creds::load_config().login_for(&site).unwrap_or_default();
+                    let Some(pw) = Some(&login).filter(|l| !l.is_empty()).and_then(|l| saved_password(&site, l)) else {
+                        // The page asks for the password (the site open stays as it is).
+                        let mut st = self.state();
+                        st["need_login"] = json!(site);
+                        return Ok(st);
+                    };
+                    let viewer = self.session.as_ref().is_some_and(|s| s.viewer());
+                    let mut session = Session::new(self.trace.clone(), viewer)?.for_site(&site)?;
+                    if let Err(e) = session.login(&login, &pw) {
+                        self.failed.insert(site.clone(), format!("{e:#}"));
+                        return Err(e);
+                    }
+                    self.failed.remove(&site);
+                    self.parked.entry(site.clone()).or_default().session = Some(session);
+                }
+                self.park_current();
+                let p = self.parked.remove(&site).context("no login")?;
+                let mut session = p.session.context("no login")?;
+                if p.loaded.is_none() {
+                    // Only read in the background so far: open the journal and role last used there.
+                    session.forget_place();
+                }
+                self.session = Some(session);
+                self.papers = p.papers;
+                self.reviews = p.reviews;
+                self.assignments = p.assignments;
+                self.loaded = p.loaded;
+                self.scope = p.scope;
+                self.unthanked = p.unthanked;
+                let mut cfg = creds::load_config();
+                cfg.site = Some(site);
+                creds::save_config(&cfg)?;
+                Ok(self.state())
+            }
+            "tag_details" => {
+                let tag = s("tag_id");
+                let session = self.session.as_mut().context("not logged in")?;
+                Ok(json!(session.with_relogin(|x| x.tag_details(&tag))?))
+            }
+            "tag_save" | "tag_delete" => {
+                let (pid, tag) = (s("paper_id"), s("tag_id"));
+                let paper = self.paper(&pid)?;
+                let include_all = self.loaded.as_ref().is_some_and(|l| l.0 && !l.1);
+                let session = self.session.as_mut().context("not logged in")?;
+                if !session.role.as_ref().is_some_and(|r| r.kind == RoleKind::Editor) {
+                    bail!("tags are on the editor's workspace");
+                }
+                // Only your own tags ("My eyes only") are changed or deleted from Docket.
+                if !tag.is_empty() {
+                    if !paper.tags.iter().any(|t| t.id == tag) {
+                        bail!("this tag is not on the paper; reload the list");
+                    }
+                    let d = session.with_relogin(|x| x.tag_details(&tag))?;
+                    if !d.private {
+                        bail!("this tag is seen by others too ({}); change it on PaperPlaza", d.scope);
+                    }
+                }
+                let label = s("label");
+                if name == "tag_delete" {
+                    session.with_relogin(|x| x.delete_tag(&tag))?;
+                } else {
+                    let tid = Some(tag.as_str()).filter(|t| !t.is_empty());
+                    session.with_relogin(|x| x.save_tag(&paper.id, tid, &s("colour"), &label, &s("memo")))?;
+                }
+                // Checked on the list read again.
+                let papers = session.with_relogin(|x| x.load_papers(include_all))?;
+                let now = papers.iter().find(|p| p.id == paper.id).map(|p| p.tags.clone()).unwrap_or_default();
+                self.papers = papers;
+                self.reviews_rev += 1;
+                let gone = !now.iter().any(|t| t.id == tag);
+                let with_label = |ts: &[crate::model::Tag]| ts.iter().filter(|t| t.label == label.trim()).count();
+                let ok = if name == "tag_delete" {
+                    gone
+                } else if tag.is_empty() {
+                    with_label(&now) > with_label(&paper.tags)
+                } else {
+                    // Changed in place, or replaced by a new tag (as the site's page does).
+                    now.iter().any(|t| t.label == label.trim() && (t.id == tag || gone))
+                };
+                if !ok {
+                    bail!("PaperPlaza's list does not show the change; look on the site");
+                }
+                Ok(json!({"papers": self.papers, "reviews_rev": self.reviews_rev}))
+            }
+            "test_logins" => {
+                let session = self.session.as_ref().context("not logged in")?;
+                let (site, (login, pw)) = (session.site().to_string(), session.credentials());
+                let lines = crate::papercept::probe_parallel(&site, &login, &pw, self.trace.clone())?;
+                Ok(json!({"site": site_name(&site), "lines": lines}))
+            }
             "journal" => {
                 let code = s("code");
                 self.session_mut()?.enter_journal(&code)?;
+                let site = self.main_site();
                 let mut cfg = creds::load_config();
-                cfg.journal = Some(code);
+                let role = cfg.place_for(&site).role_label;
+                cfg.set_place(&site, Some(code), role);
                 creds::save_config(&cfg)?;
                 self.papers.clear();
                 self.loaded = None;
@@ -666,8 +1237,9 @@ impl App {
                 let session = self.session_mut()?;
                 session.enter_role(&cmd)?;
                 let label = session.role.as_ref().map(|r| r.label.clone());
+                let site = session.site().to_string();
                 let mut cfg = creds::load_config();
-                cfg.role_label = label;
+                cfg.set_place(&site, None, label);
                 creds::save_config(&cfg)?;
                 self.papers.clear();
                 self.loaded = None;
@@ -680,11 +1252,28 @@ impl App {
             "load" => {
                 let include_all = input.get("include_all").and_then(Value::as_bool).unwrap_or(false);
                 let reviewer = self.session.as_ref().context("not logged in")?.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer);
+                let cached = input.get("cached").and_then(Value::as_bool).unwrap_or(false);
+                // Another scope of the reviewer list: this site's rows already read serve again.
+                let scope = Scope::parse(&input);
+                let main = self.main_site();
+                let known = self.rows.get(&main).filter(|r| r.include_all == include_all && !r.failed).map(|r| (r.list.clone(), r.at));
+                if cached && reviewer && scope != Scope::Journal && scope != self.scope && self.loaded.is_some() {
+                    if let Some((mut list, at)) = known {
+                        let mut warnings = Vec::new();
+                        self.scope = scope;
+                        if scope == Scope::All {
+                            self.start_others(include_all, false, &mut warnings);
+                            list.extend(self.other_rows());
+                        }
+                        self.assignments = list;
+                        self.loaded = Some((include_all, true, at, warnings));
+                    }
+                }
                 // A second tab: the list already read, without asking PaperPlaza again.
-                if input.get("cached").and_then(Value::as_bool).unwrap_or(false) {
+                if cached {
                     return Ok(match &self.loaded {
                         Some((all, rev, at, warnings)) if *all == include_all && *rev == reviewer
-                            && (!reviewer || input.get("all_journals").and_then(Value::as_bool).unwrap_or(false) == self.everywhere) => {
+                            && (!reviewer || Scope::parse(&input) == self.scope) => {
                             let as_of = if at.date_naive() == chrono::Local::now().date_naive() { at.format("%H:%M") } else { at.format("%-d %b %H:%M") };
                             let mut v = self.listing(reviewer, warnings);
                             v["cached"] = json!(true);
@@ -697,9 +1286,10 @@ impl App {
                 self.dates.clear();
                 let mut warnings = Vec::new();
                 if reviewer {
-                    let everywhere = input.get("all_journals").and_then(Value::as_bool).unwrap_or(false);
-                    let assignments = self.read_mine(include_all, everywhere, &mut warnings)?;
-                    self.everywhere = everywhere;
+                    let scope = Scope::parse(&input);
+                    let refresh = input.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                    self.scope = scope;
+                    let assignments = self.read_mine(include_all, scope, refresh, &mut warnings)?;
                     self.unthanked = None;
                     self.papers.clear();
                     self.reviews.clear();
@@ -753,6 +1343,13 @@ impl App {
             "refresh_paper" => {
                 self.refresh_paper(&s("paper_id"))?;
                 Ok(json!({"reviews": self.reviews, "reviews_rev": self.reviews_rev}))
+            }
+            "progress" => {
+                // The other sites' rows, as the background reads end.
+                self.drain();
+                let reviewer = self.session.as_ref().and_then(|s| s.role.as_ref()).is_some_and(|r| r.kind == RoleKind::Reviewer);
+                let warnings = self.loaded.as_ref().map(|l| l.3.clone()).unwrap_or_default();
+                Ok(self.listing(reviewer, &warnings))
             }
             "snapshot" => {
                 // What the main window shows, for the other windows (nothing is read from the site).
@@ -1408,11 +2005,27 @@ impl App {
                 Ok(json!({}))
             }
             "schedule_preview" => {
-                let session = self.session.as_mut().context("not logged in")?;
-                let (journal, role) = (session.journal.clone(), session.role.clone());
+                // Every site with active schedules, each with its own login.
+                self.session.as_ref().context("not logged in")?;
                 self.store = Store::load();
-                let (lines, any) = scheduler::preview(session, &self.store);
-                session.restore(journal, role)?;
+                let sites = self.in_order(self.store.schedules.iter().filter(|s| s.state == State::Active).map(|s| s.site.clone()).filter(|s| !s.is_empty()));
+                let (mut lines, mut any) = (Vec::new(), false);
+                for site in sites {
+                    let store = Store::load();
+                    let got = self.with_site(&site, |session| {
+                        let (journal, role) = (session.journal.clone(), session.role.clone());
+                        let out = scheduler::preview(session, &store);
+                        let _ = session.restore(journal, role);
+                        out
+                    });
+                    match got {
+                        Ok((l, a)) => {
+                            any |= a;
+                            lines.extend(l.into_iter().map(|x| self.on_site(&site, x)));
+                        }
+                        Err(e) => lines.push(self.on_site(&site, format!("cannot check: {e:#}"))),
+                    }
+                }
                 Ok(json!({"lines": lines, "any": any}))
             }
             "schedule_set_all" => {
@@ -1471,6 +2084,67 @@ impl App {
                 Ok(json!({"schedules": self.store.schedules}))
             }
             "execute" => self.execute(input.get("plan_id").and_then(Value::as_u64).unwrap_or(0)),
+            "account_save" => {
+                // Settings → Accounts (or the start screen): a site's login, password and use.
+                let site = s("site");
+                if !SITES.iter().any(|(h, _)| *h == site) {
+                    bail!("unknown site {site}");
+                }
+                let (id, pw) = (s("login_id").trim().to_string(), s("password"));
+                let mut cfg = creds::load_config();
+                let before = cfg.login_for(&site).unwrap_or_default();
+                if id.is_empty() {
+                    cfg.logins.remove(&site);
+                    if site == SITES[0].0 {
+                        cfg.login_id = None;
+                    }
+                } else {
+                    cfg.logins.insert(site.clone(), id.clone());
+                    if site == SITES[0].0 {
+                        cfg.login_id = Some(id.clone());
+                    }
+                }
+                let used = input.get("use").and_then(Value::as_bool).unwrap_or(true);
+                cfg.unused_sites.retain(|u| *u != site);
+                if !used {
+                    cfg.unused_sites.push(site.clone());
+                }
+                creds::save_config(&cfg)?;
+                let mut warning = None;
+                if !id.is_empty() && !pw.is_empty() {
+                    if let Err(e) = creds::set_password(&creds::account(&site, &id), &pw) {
+                        warning = Some(format!("The password could not be saved: {e:#}"));
+                    }
+                }
+                if before != id {
+                    self.failed.remove(&site);
+                }
+                let mut st = self.state();
+                if let Some(w) = warning {
+                    st["warning"] = json!(w);
+                }
+                Ok(st)
+            }
+            "account_test" => {
+                // One login to check the details (viewer mode), then log out.
+                let site = s("site");
+                let id = s("login_id").trim().to_string();
+                if !SITES.iter().any(|(h, _)| *h == site) || id.is_empty() {
+                    bail!("give the site and the login");
+                }
+                let pw = Some(s("password")).filter(|p| !p.is_empty()).or_else(|| saved_password(&site, &id)).context("give the password (none is saved)")?;
+                let mut t = Session::new(self.trace.clone(), true)?.for_site(&site)?;
+                t.login(&id, &pw)?;
+                let n = t.journals.len() + t.conferences.len();
+                t.logout();
+                Ok(json!({"ok": true, "places": n}))
+            }
+            "connect" => {
+                let viewer = input.get("viewer").and_then(Value::as_bool).unwrap_or_else(|| creds::load_config().viewer);
+                let given: HashMap<String, String> = serde_json::from_value(input.get("passwords").cloned().unwrap_or(json!({}))).unwrap_or_default();
+                let remember = input.get("remember").and_then(Value::as_bool).unwrap_or(true);
+                self.connect(viewer, &given, remember)
+            }
             "forget" => {
                 let site = Some(s("site")).filter(|x| !x.is_empty()).unwrap_or_else(|| SITES[0].0.to_string());
                 if let Some(id) = creds::load_config().login_for(&site) {
@@ -1482,9 +2156,16 @@ impl App {
                 if let Some(mut s) = self.session.take() {
                     s.logout();
                 }
-                for (_, mut o) in self.others.drain() {
-                    o.logout();
+                // Every site: reads still running are dropped when they end.
+                self.generation += 1;
+                for (_, p) in self.parked.drain() {
+                    if let Some(mut o) = p.session {
+                        o.logout();
+                    }
                 }
+                self.rows.clear();
+                self.reading.clear();
+                self.failed.clear();
                 self.papers.clear();
                 self.loaded = None;
                 self.reviews.clear();
@@ -1537,21 +2218,28 @@ impl App {
             .map(|(host, name)| {
                 let id = cfg.login_for(host).unwrap_or_default();
                 let saved = !id.is_empty() && creds::get_password(&creds::account(host, &id)).is_some();
-                json!({"host": host, "name": name, "login_id": id, "has_saved_password": saved})
+                // Logged in now (open, set aside, or being read).
+                let open = self.session.as_ref().is_some_and(|s| s.site() == *host)
+                    || self.parked.get(*host).is_some_and(|p| p.session.is_some())
+                    || self.reading.contains(*host);
+                let used = !id.is_empty() && !cfg.unused_sites.iter().any(|u| u == host);
+                json!({"host": host, "name": name, "login_id": id, "has_saved_password": saved, "open": open, "used": used,
+                       "error": self.failed.get(*host)})
             })
             .collect();
         let site = self.session.as_ref().map(|s| s.site().to_string()).or(cfg.site.clone()).unwrap_or_else(|| SITES[0].0.to_string());
         let mine = sites.iter().find(|x| x["host"] == site.as_str()).cloned().unwrap_or(json!({}));
         let (saved_id, has_saved_password) = (mine["login_id"].as_str().unwrap_or("").to_string(), mine["has_saved_password"].as_bool().unwrap_or(false));
         let prefs = json!({"invite_defaults": cfg.invite_defaults, "message_defaults": cfg.message_defaults, "table": cfg.table});
+        let place = cfg.place_for(&site);
         match &self.session {
             None => json!({"logged_in": false, "site": site, "sites": sites, "login_id": saved_id, "has_saved_password": has_saved_password,
-                           "saved_journal": cfg.journal, "saved_role": cfg.role_label, "saved_viewer": cfg.viewer,
+                           "saved_journal": place.journal, "saved_role": place.role_label, "saved_viewer": cfg.viewer,
                            "auto_login": cfg.auto_login, "prefs": prefs}),
             Some(s) => json!({
                 "logged_in": true, "site": site, "sites": sites, "login_id": s.login_id(), "has_saved_password": has_saved_password, "viewer": s.viewer(),
                 "journals": s.journals, "journal": s.journal, "roles": s.roles, "role": s.role,
-                "saved_journal": cfg.journal, "saved_role": cfg.role_label, "prefs": prefs,
+                "saved_journal": place.journal, "saved_role": place.role_label, "prefs": prefs,
             }),
         }
     }
@@ -1858,7 +2546,7 @@ mod tests {
         assert_eq!(mine["assignments"].as_array().unwrap().len(), xn("reviewer.items"));
         assert!(app.api("plan", json!({"action": "cancel", "review_ids": [x("reviewer.canceled.id")]})).is_err(), "no actions on own reviews");
         // Every journal of the Access page (the replay answers each with the same workspace), then back to this one.
-        let every = app.api("load", json!({"include_all": true, "all_journals": true})).unwrap();
+        let every = app.api("load", json!({"include_all": true, "scope": "site"})).unwrap();
         let list = every["assignments"].as_array().unwrap();
         assert_eq!(list.len(), xn("reviewer.items") * 2 + xn("conferences.rows"), "TAC, L-CSS and a conference: {}", every["warnings"]);
         assert!(list.iter().any(|a| a["venue"] == x("conferences.first_name").as_str() && a["journal"] == format!("conf:{}", x("conferences.conf_id")).as_str()));
@@ -1877,7 +2565,22 @@ mod tests {
         conf.logins.insert("ifac-sms.org".into(), "someone@example.org".into());
         creds::save_config(&conf).unwrap();
         unsafe { std::env::set_var("DOCKET_TEST_OTHER_PASSWORD", "x") };
-        let both = app.api("load", json!({"include_all": true, "all_journals": true})).unwrap();
+        // "All sites": this site's rows at once, the other site's from a background read.
+        let first = app.api("load", json!({"include_all": true, "scope": "all"})).unwrap();
+        assert_eq!(first["pending"], true);
+        assert_eq!(first["sites"][0]["reading"], true);
+        assert!(first["assignments"].as_array().unwrap().iter().all(|a| a["site"] != "ifac-sms.org"));
+        assert!(app.session_for("ifac-sms.org").err().unwrap().to_string().contains("still being read"));
+        let mut both = first;
+        for _ in 0..600 {
+            both = app.api("progress", json!({})).unwrap();
+            if both["pending"] == false {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(both["pending"], false);
+        assert_eq!(both["sites"][0]["count"].as_u64().unwrap() as usize * 2, both["assignments"].as_array().unwrap().len());
         let rows = both["assignments"].as_array().unwrap();
         let ifac: Vec<&Value> = rows.iter().filter(|a| a["site"] == "ifac-sms.org").collect();
         assert_eq!(ifac.len() * 2, rows.len(), "the other site's rows are added: {}", both["warnings"]);
@@ -1886,11 +2589,55 @@ mod tests {
         let theirs = ifac.iter().find(|a| a["can_inspect"] == true).unwrap();
         let h = app.api("my_history", json!({"review_id": theirs["review_id"], "journal": theirs["journal"], "site": "ifac-sms.org"})).unwrap();
         assert!(h["inspection"].is_object());
-        assert!(app.others.contains_key("ifac-sms.org"));
+        assert!(app.parked.get("ifac-sms.org").is_some_and(|p| p.session.is_some()));
         assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, "tac", "this site's session is untouched");
+        // Loading again uses the other site's rows already read; Reload reads it again.
+        let again = app.api("load", json!({"include_all": true, "scope": "all"})).unwrap();
+        assert_eq!((again["pending"].clone(), again["assignments"].as_array().unwrap().len()), (json!(false), rows.len()));
+        let fresh = app.api("load", json!({"include_all": true, "scope": "all", "refresh": true})).unwrap();
+        assert_eq!(fresh["pending"], true);
+        // Switching site: waits for that read, opens the site's login (no journal yet), keeps this one aside.
+        let st = app.api("switch_site", json!({"site": "ifac-sms.org"})).unwrap();
+        assert_eq!((st["site"].as_str(), st["logged_in"].as_bool()), (Some("ifac-sms.org"), Some(true)));
+        assert!(st["journal"].is_null(), "opened from its Access page");
+        assert!(st["sites"].as_array().unwrap().iter().all(|x| x["open"] == (x["host"] != "controls.papercept.net")));
+        assert!(app.reviews.is_empty() && app.assignments.is_empty());
+        let st = app.api("switch_site", json!({"site": "css.paperplaza.net"})).unwrap();
+        assert_eq!((st["site"].as_str(), st["journal"]["code"].as_str(), st["role"]["kind"].as_str()), (Some("css.paperplaza.net"), Some("tac"), Some("reviewer")));
+        let back = app.api("load", json!({"include_all": true, "scope": "all", "cached": true})).unwrap();
+        assert_eq!(back["cached"], true, "the list shown before, at once");
+        assert_eq!(back["assignments"].as_array().unwrap().len(), rows.len());
+        // A site with no saved login: the page asks for it, nothing changes.
+        let st = app.api("switch_site", json!({"site": "controls.papercept.net"})).unwrap();
+        assert_eq!((st["need_login"].as_str(), st["site"].as_str()), (Some("controls.papercept.net"), Some("css.paperplaza.net")));
+        // Automatic invitations of another site run with that site's login, from here.
+        assert_eq!(app.in_order(["ifac-sms.org".to_string(), "css.paperplaza.net".to_string(), "ifac-sms.org".to_string()]), vec!["css.paperplaza.net", "ifac-sms.org"]);
+        let mut store = Store::load();
+        let paper = crate::model::Paper {
+            id: x("paper.id"), number: format!("{}.1", x("paper.id")), reviews_cmd: format!("Reviews{}", x("paper.id").replace('-', "")),
+            kind: String::new(), status: String::new(), received: String::new(), latest_decision: String::new(), next_due: String::new(),
+            editor: String::new(), handled_by: String::new(), authors: String::new(), title: "T".into(), download_cmd: String::new(), tags: Vec::new(),
+        };
+        let sid = store.upsert(None, &paper, "tac", 1, 1, None, vec![("12345".into(), "Doe, Jane".into())]).unwrap();
+        store.schedules.iter_mut().find(|s| s.id == sid).unwrap().site = "ifac-sms.org".into();
+        store.save().unwrap();
+        app.parked.get_mut("ifac-sms.org").unwrap().session = None;
+        let pv = app.api("schedule_preview", json!({})).unwrap();
+        let lines: Vec<&str> = pv["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.starts_with("IFAC: ")), "{lines:?}");
+        assert!(app.parked.get("ifac-sms.org").is_some_and(|p| p.session.is_some()), "logged in there with the saved password, kept aside");
+        assert_eq!(app.session.as_ref().unwrap().site(), "css.paperplaza.net");
+        let mut store = Store::load();
+        store.schedules.retain(|s| s.id != sid);
+        store.save().unwrap();
+        assert!(app.run_notes(None).unwrap().is_empty(), "no site notes turned on");
         conf.logins.remove("ifac-sms.org");
         creds::save_config(&conf).unwrap();
-        app.others.clear();
+        for (_, p) in app.parked.drain() {
+            p.session.map(|mut s| s.logout());
+        }
+        app.rows.clear();
+        app.scope = Scope::Journal;
 
         // Switching back to the editor role from the reviewer workspace.
         app.api("role", json!({"command": "Access_597_4"})).unwrap();
@@ -1931,10 +2678,42 @@ mod tests {
         assert_eq!(fresh["reviews"].as_array().unwrap().len(), xn("ui.reviews"));
         assert_eq!(of(&fresh, &x("paper.id")), of(&loaded, &x("paper.id")));
         assert!(of(&fresh, &x("paper.id")) > 0);
-        assert_eq!(fresh["reviews_rev"], 2, "after the background read above");
-        assert_eq!(app.api("automation_status", json!({})).unwrap()["reviews_rev"], 2);
+        assert_eq!(fresh["reviews_rev"], rev + 2, "after the background read above");
+        assert_eq!(app.api("automation_status", json!({})).unwrap()["reviews_rev"], rev + 2);
         assert!(seen.lock().unwrap().len() > before, "read from the site");
         assert!(app.api("refresh_paper", json!({"paper_id": "no-such-paper"})).is_err());
+        // Two more logins at once (the replay keeps no state, so they stay apart).
+        let t = app.api("test_logins", json!({})).unwrap();
+        let lines: Vec<&str> = t["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert!(lines.last().unwrap().contains("looks possible"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Time:")), "{lines:?}");
+        // Connect: every site in use at once (the replay answers both), the last site used opens.
+        app.api("logout", json!({})).unwrap();
+        app.api("account_save", json!({"site": "ifac-sms.org", "login_id": "someone@example.org", "password": "", "use": true})).unwrap();
+        app.api("account_save", json!({"site": "controls.papercept.net", "login_id": "", "use": false})).unwrap();
+        let st = app.api("connect", json!({"viewer": false})).unwrap();
+        assert_eq!((st["logged_in"].as_bool(), st["site"].as_str()), (Some(true), Some("css.paperplaza.net")), "{st}");
+        assert_eq!(st["need_password"], json!([]));
+        let sites = st["sites"].as_array().unwrap();
+        assert!(sites.iter().filter(|x| x["used"] == true).all(|x| x["open"] == true), "{sites:?}");
+        assert!(app.parked.get("ifac-sms.org").is_some_and(|p| p.session.is_some()));
+        // Connect again: nothing to do, nothing changes.
+        let again = app.api("connect", json!({})).unwrap();
+        assert_eq!(again["site"], "css.paperplaza.net");
+        // A site without a password is named, not an error, when another connects.
+        app.api("logout", json!({})).unwrap();
+        unsafe { std::env::remove_var("DOCKET_TEST_OTHER_PASSWORD") };
+        let st = app.api("connect", json!({"passwords": {"css.paperplaza.net": "x"}})).unwrap();
+        assert_eq!(st["logged_in"], true);
+        assert_eq!(st["need_password"][0]["host"], "ifac-sms.org");
+        app.api("logout", json!({})).unwrap();
+        assert!(app.api("connect", json!({})).unwrap()["logged_in"] == false, "no password at all: asks for them");
+        app.api("account_save", json!({"site": "ifac-sms.org", "login_id": "", "use": false})).unwrap();
+        // Back to the editor workspace for what follows.
+        app.api("connect", json!({"passwords": {"css.paperplaza.net": "x"}})).unwrap();
+        app.api("journal", json!({"code": "tac"})).unwrap();
+        app.api("role", json!({"command": "Access_597_4"})).unwrap();
+        app.api("load", json!({})).unwrap();
 
         // PaperPlaza's letters as message templates, with Docket's placeholders.
         let letters = app.api("site_letters", json!({})).unwrap();

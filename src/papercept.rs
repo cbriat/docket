@@ -12,6 +12,7 @@ use regex::Regex;
 use scraper::ElementRef;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 static PREVIOUS_SUBMISSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Reviews for .*Previous Submission (\S+)").unwrap());
 
@@ -107,6 +108,8 @@ pub struct Session {
     pub conferences: Vec<Conference>,
     /// The site's Access page as last shown after logging in (its "Enter" commands).
     access: Option<Page>,
+    /// Where the editor workspace's tags are read and saved: (tags_aja.pl, token, PIN, user).
+    tag_ctx: Option<(String, String, String, String)>,
     pub journal: Option<Journal>,
     pub roles: Vec<Role>,
     pub role: Option<Role>,
@@ -125,6 +128,7 @@ impl Session {
             journals: Vec::new(),
             conferences: Vec::new(),
             access: None,
+            tag_ctx: None,
             journal: None,
             roles: Vec::new(),
             role: None,
@@ -187,6 +191,103 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// The login and password of this session (for another login of the same account).
+    pub fn credentials(&self) -> (String, String) {
+        (self.login_id.clone(), self.password.clone())
+    }
+
+    /// Read the open workspace again (a plain reload of its list).
+    fn reread(&mut self) -> Result<()> {
+        match self.role.as_ref().map(|r| r.kind) {
+            Some(RoleKind::Reviewer) => self.load_assignments(false).map(|_| ()),
+            Some(RoleKind::Editor) => self.load_papers(false).map(|_| ()),
+            None => bail!("no workspace is open"),
+        }
+    }
+
+    /// Remember where the tags of the open workspace are read and saved.
+    fn note_tag_ctx(&mut self) {
+        if let Some(c) = self.page.as_ref().and_then(tag_context_in) {
+            self.tag_ctx = Some(c);
+        }
+    }
+
+    fn tag_ctx(&mut self) -> Result<(String, String, String, String)> {
+        self.note_tag_ctx();
+        if self.tag_ctx.is_none() && self.role.as_ref().is_some_and(|r| r.kind == RoleKind::Editor) {
+            self.load_papers(false)?;
+        }
+        self.tag_ctx.clone().context("no tags on this workspace (open an editor workspace)")
+    }
+
+    /// A tag's box (label, memo, scope, …), as the site shows it; only read.
+    pub fn tag_details(&mut self, tag_id: &str) -> Result<TagDetails> {
+        if !tag_id.chars().all(|c| c.is_ascii_digit()) || tag_id.is_empty() {
+            bail!("bad tag");
+        }
+        let (url, token, pin, uid) = self.tag_ctx()?;
+        let referer = self.page.as_ref().map(|p| p.url.clone()).unwrap_or_default();
+        let body = format!("Token={token}&PIN={pin}&UserID={uid}&ShowTag=ON&tagID={tag_id}");
+        let text = self.http.post_ajax_read(&url, body, &referer)?;
+        if text.trim_start().starts_with("Error") {
+            bail!("{}", text.trim());
+        }
+        let d = parse_tag_box(&Page::parse(&url, text), tag_id);
+        if d.lines.is_empty() {
+            bail!("PaperPlaza did not show the tag");
+        }
+        Ok(d)
+    }
+
+    /// Create (no `tag_id`) or change a tag on a paper, seen by you only
+    /// ("My eyes only"). `colour` is one of TAG_COLOURS' names.
+    pub fn save_tag(&mut self, paper_id: &str, tag_id: Option<&str>, colour: &str, label: &str, memo: &str) -> Result<()> {
+        if !TAG_COLOURS.iter().any(|(n, _)| *n == colour) {
+            bail!("unknown tag colour {colour}");
+        }
+        let label = label.trim();
+        if label.is_empty() {
+            bail!("give the tag a label");
+        }
+        let (lbl, memo) = (tag_hex("label", label, 12)?, tag_hex("memo", memo.trim(), 250)?);
+        if !paper_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || tag_id.is_some_and(|t| !t.chars().all(|c| c.is_ascii_digit())) {
+            bail!("bad paper or tag");
+        }
+        let (url, token, pin, uid) = self.tag_ctx()?;
+        let referer = self.page.as_ref().map(|p| p.url.clone()).unwrap_or_default();
+        let body = format!(
+            "Token={token}&PIN={pin}&SaveTag=ON&Submission_ID={paper_id}&UserID={uid}&TagID={}&Name={colour}&Label={lbl}&Memo={memo}&Scope=",
+            tag_id.unwrap_or("")
+        );
+        let text = self.http.post_ajax(&url, body, "text/plain;charset=UTF-8", &referer)?;
+        if text.trim_start().starts_with("Error") {
+            bail!("{}", text.trim());
+        }
+        Ok(())
+    }
+
+    /// Delete one of your tags.
+    pub fn delete_tag(&mut self, tag_id: &str) -> Result<()> {
+        if !tag_id.chars().all(|c| c.is_ascii_digit()) || tag_id.is_empty() {
+            bail!("bad tag");
+        }
+        let (url, token, pin, _) = self.tag_ctx()?;
+        let referer = self.page.as_ref().map(|p| p.url.clone()).unwrap_or_default();
+        let text = self.http.post_ajax(&url, format!("Token={token}&PIN={pin}&DeleteTag=ON&tagID={tag_id}"), "text/plain;charset=UTF-8", &referer)?;
+        if text.trim_start().starts_with("Error") {
+            bail!("{}", text.trim());
+        }
+        Ok(())
+    }
+
+    /// Forget the journal and role open (not on the server: the next
+    /// enter_journal starts from the journal's own address).
+    pub fn forget_place(&mut self) {
+        self.journal = None;
+        self.role = None;
+        self.roles.clear();
     }
 
     /// Log out on the server so the session token stops working.
@@ -355,6 +456,14 @@ impl Session {
             // the paper's row is looked for on each.
             self.find_in_workspace(reviews_cmd)?;
             self.cmd(reviews_cmd)?;
+            // Through the paper's decision page (a paper awaiting your decision).
+            if reviews_cmd.starts_with("Decision") {
+                let p = self.current()?;
+                if !(p.hidden("Submission_ID").is_some_and(|s| same_id(&s, paper_id)) && p.has_command("Reviews")) {
+                    bail!("the decision page of {paper_id} has no link to its reviews (got '{}')", p.title);
+                }
+                self.cmd("Reviews")?;
+            }
         }
         let p = self.current()?;
         if !p.hidden("Submission_ID").is_some_and(|s| same_id(&s, paper_id)) {
@@ -410,6 +519,7 @@ impl Session {
                 bail!("the workspace stays on page {cur} instead of the first one");
             }
         }
+        self.note_tag_ctx();
         let mut papers = parse_workspace(self.current()?);
         let mut guard = 0;
         while let Some((cur, total)) = page_of(self.current()?) {
@@ -1747,7 +1857,7 @@ pub fn parse_journals(page: &Page) -> Vec<Journal> {
     out
 }
 
-static FORM_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"check\('(\w+)','(options|text)','([^']*)'\)").unwrap());
+static FORM_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"check\('(\w+)','(options|text|select)','([^']*)'\)").unwrap());
 static FORM_LEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"checkcommentslength\('(\w+)',\s*(\d+)").unwrap());
 
 /// The question a form control answers: the first cell of the nearest row
@@ -1895,11 +2005,24 @@ static INVITE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Submission nu
 pub fn parse_invitation(page: &Page) -> Invitation {
     let doc = page.doc();
     let mut out = Invitation { review_id: page.hidden("Review_ID").unwrap_or_default(), ..Default::default() };
+    // Keywords and Abstract: a full-width heading row, then a full-width row with the text.
+    let mut heading = String::new();
     for tr in doc.select(&sel("tr")) {
         let cs = cells(&tr);
         if cs.len() != 2 {
+            heading.clear();
             continue;
         }
+        if cs[0].id() == cs[1].id() {
+            match heading.as_str() {
+                "Keywords" => out.keywords = element_text(&cs[0]),
+                "Abstract" => out.abstract_text = cell_text(&cs[0]),
+                _ => {}
+            }
+            heading = element_text(&cs[0]);
+            continue;
+        }
+        heading.clear();
         let v = || element_text(&cs[1]);
         match element_text(&cs[0]).as_str() {
             "References" => {
@@ -1996,6 +2119,82 @@ pub fn parse_conference_assignments(page: &Page, code: &str, venue: &str) -> Vec
     out
 }
 
+/// The tag colours of the site's tag box: (name, CSS colour).
+pub const TAG_COLOURS: [(&str, &str); 10] = [
+    ("Red", "red"), ("White", "white"), ("Blue", "blue"), ("Orange", "orange"), ("Maroon", "maroon"),
+    ("Aquamarine", "aqua"), ("Black", "black"), ("Yellow", "yellow"), ("Gray", "darkslategray"), ("Lime", "lime"),
+];
+
+fn style_of(style: &str, prop: &str) -> String {
+    style.split(';').find_map(|d| d.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(prop)).map(|(_, v)| v.trim().to_string())).unwrap_or_default()
+}
+
+/// A row's tags: the boxes `tgnr<id>` in its cell `tgcl<submission>`.
+fn tags_in(row: &ElementRef) -> Vec<Tag> {
+    let mut out = Vec::new();
+    for cell in row.select(&sel("td[id^='tgcl']")) {
+        for d in cell.select(&sel("div[id^='tgnr']")) {
+            let id = d.value().attr("id").unwrap_or("").trim_start_matches("tgnr").to_string();
+            let style = d.value().attr("style").unwrap_or("");
+            let background = style_of(style, "background-color");
+            let name = TAG_COLOURS.iter().find(|(_, c)| c.eq_ignore_ascii_case(&background)).map(|(n, _)| n.to_string()).unwrap_or_default();
+            out.push(Tag { id, name, color: style_of(style, "color"), background, label: element_text(&d) });
+        }
+    }
+    out
+}
+
+/// The box the site shows for a tag (tags_aja.pl ShowTag): its lines.
+pub fn parse_tag_box(page: &Page, id: &str) -> TagDetails {
+    let doc = page.doc();
+    let mut out = TagDetails { id: id.to_string(), ..Default::default() };
+    for tr in doc.select(&sel("tr")) {
+        let cs: Vec<ElementRef> = tr.children().filter_map(ElementRef::wrap).filter(|c| c.value().name() == "td").collect();
+        if cs.len() != 2 {
+            continue;
+        }
+        let (k, v) = (element_text(&cs[0]), cell_text(&cs[1]).trim().to_string());
+        if k.is_empty() || k == "Close" {
+            continue;
+        }
+        match k.as_str() {
+            "Label" => out.label = v.clone(),
+            "Memo" => out.memo = v.clone(),
+            "Scope" => out.scope = v.clone(),
+            _ => {}
+        }
+        out.lines.push([k, v]);
+    }
+    out.private = out.scope.to_lowercase().contains("eyes only");
+    out
+}
+
+/// Text for the site's tags: each character as two hex digits (the page's
+/// encodeToHex), so only characters up to U+00FF.
+fn tag_hex(what: &str, s: &str, max: usize) -> Result<String> {
+    if s.chars().count() > max {
+        bail!("the {what} is at most {max} characters on PaperPlaza");
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        let n = c as u32;
+        if n > 0xFF || (n < 0x20 && c != '\n') {
+            bail!("the {what} cannot contain “{c}” on PaperPlaza (letters with accents are fine, symbols and emoji are not)");
+        }
+        out.push_str(&format!("{n:02x}"));
+    }
+    Ok(out)
+}
+
+/// Where a workspace page reads and saves its tags: (tags_aja.pl, token, PIN, user).
+pub fn tag_context_in(page: &Page) -> Option<(String, String, String, String)> {
+    TAG_CTX.captures(&page.html).map(|c| (c[1].to_string(), c[2].to_string(), c[3].to_string(), c[4].to_string()))
+}
+
+static TAG_CTX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"updateTheTag\('([^']+tags_aja\.pl)','(\w+)','(\d+)',(\d+),'(\d+)'").unwrap());
+
+static DECISION_CMD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Decision\d+$").unwrap());
+
 pub fn parse_workspace(page: &Page) -> Vec<Paper> {
     let doc = page.doc();
     let Some(t) = find_table(&doc, &["Number.Version", "Status", "Title"]) else { return Vec::new() };
@@ -2004,7 +2203,10 @@ pub fn parse_workspace(page: &Page) -> Vec<Paper> {
     let (sup, hand, auth, title) = (t.col("Supervised"), t.col("Handled"), t.col("Authors"), t.col("Title"));
     let mut out = Vec::new();
     for row in &t.rows {
-        let Some(reviews_cmd) = commands_in(row).into_iter().find(|c| c.starts_with("Reviews")) else {
+        // A paper awaiting your decision has "Decision" instead of "Reviews":
+        // its decision page leads to the reviews (see goto_reviews).
+        let cmds = commands_in(row);
+        let Some(reviews_cmd) = cmds.iter().find(|c| c.starts_with("Reviews")).or_else(|| cmds.iter().find(|c| DECISION_CMD.is_match(c))).cloned() else {
             continue;
         };
         let cs = cells(row);
@@ -2033,6 +2235,7 @@ pub fn parse_workspace(page: &Page) -> Vec<Paper> {
             authors: value(auth),
             title: text(title),
             download_cmd: commands_in(row).into_iter().find(|c| c.starts_with("Download")).unwrap_or_default(),
+            tags: tags_in(row),
         });
     }
     out
@@ -2994,5 +3197,112 @@ mod extension_tests {
             assert_eq!(s.iter().map(|&x| x as i64).sum::<i64>(), d);
             assert!(s.len() <= (d as usize).div_ceil(28) + 3, "{d}: {s:?}");
         }
+    }
+}
+
+/// Whether two logins of the same account can work at once on a site:
+/// two new logins in viewer mode (only pages are read), each opens a
+/// journal's workspace at the same time and reads it again, and each must
+/// still be logged in and in its own journal. Both log out at the end.
+pub fn probe_parallel(site: &str, login: &str, password: &str, trace: Option<PathBuf>) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let open = |n: &str| -> Result<Session> {
+        let mut s = Session::new(trace.clone(), true)?.for_site(site)?;
+        s.login(login, password).with_context(|| format!("login {n}"))?;
+        Ok(s)
+    };
+    let mut a = open("A")?;
+    let mut b = open("B")?;
+    lines.push("Two logins of your account at once: both accepted.".to_string());
+    // Journals where you have a role, for each login its own when there are two.
+    let mut places = Vec::new();
+    for j in a.journals.clone() {
+        if a.enter_journal(&j.code).is_err() {
+            continue;
+        }
+        if let Some(r) = a.roles.first().cloned() {
+            places.push((j, r));
+        }
+        if places.len() == 2 {
+            break;
+        }
+    }
+    let Some(first) = places.first().cloned() else {
+        a.logout();
+        b.logout();
+        lines.push("No journal with a role to try: nothing more to test.".to_string());
+        return Ok(lines);
+    };
+    let second = places.get(1).cloned().unwrap_or_else(|| first.clone());
+    // What a login sees once in its workspace: the page's address and title.
+    let enter = |s: &mut Session, (j, r): &(Journal, Role)| -> Result<(Duration, String)> {
+        let t = Instant::now();
+        s.enter_journal(&j.code)?;
+        s.enter_role(&r.command)?;
+        s.reread()?;
+        let seen = s.page.as_ref().map(|p| format!("{} {}", p.url, p.title)).unwrap_or_default();
+        Ok((t.elapsed(), seen))
+    };
+    // One after the other (what each sees alone), then both at once.
+    let alone = enter(&mut a, &first).and_then(|x| enter(&mut b, &second).map(|y| (x, y)));
+    let one = alone.as_ref().map(|(x, y)| x.0 + y.0).map_err(|e| anyhow!("{e:#}"));
+    let alone = alone.map(|(x, y)| [x.1, y.1]).unwrap_or_default();
+    if let Err(e) = &one {
+        a.logout();
+        b.logout();
+        lines.push(format!("Reading with the two logins one after the other already failed: {e}"));
+        lines.push("Result: not known; try again later.".into());
+        return Ok(lines);
+    }
+    let (ra, rb, both) = std::thread::scope(|sc| {
+        let t = Instant::now();
+        let ha = sc.spawn(|| enter(&mut a, &first));
+        let hb = sc.spawn(|| enter(&mut b, &second));
+        let (ra, rb) = (ha.join().expect("thread"), hb.join().expect("thread"));
+        (ra, rb, t.elapsed())
+    });
+    let mut ok = true;
+    for (i, (n, r, (j, _))) in [("A", &ra, &first), ("B", &rb, &second)].into_iter().enumerate() {
+        match r {
+            Err(e) if e.downcast_ref::<SessionExpired>().is_some() => {
+                ok = false;
+                lines.push(format!("Login {n} was logged out while the other worked: the site keeps one login at a time."));
+            }
+            Err(e) => {
+                ok = false;
+                lines.push(format!("Login {n} failed: {e:#}"));
+            }
+            Ok((_, seen)) => {
+                if alone.get(i).is_none_or(|x| x != seen) {
+                    ok = false;
+                    lines.push(format!("Login {n} saw another page in {} than when working alone: the logins mix their pages.", j.name.trim()));
+                }
+            }
+        }
+    }
+    if ok {
+        let what = if first.0.code == second.0.code { format!("the same journal ({})", first.0.name.trim()) } else { format!("{} and {}", first.0.name.trim(), second.0.name.trim()) };
+        lines.push(format!("Both logins read {what} at the same time and each stayed in its own workspace."));
+        if let Ok(seq) = one {
+            lines.push(format!("Time: {:.1} s one after the other, {:.1} s at the same time.", seq.as_secs_f64(), both.as_secs_f64()));
+        }
+    }
+    a.logout();
+    b.logout();
+    lines.push(if ok { "Result: reading one site with several logins at once looks possible.".into() } else { "Result: Docket should keep to one login per site.".into() });
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::tag_hex;
+
+    #[test]
+    fn tag_text_as_the_page_sends_it() {
+        assert_eq!(tag_hex("label", "1/3/Q", 12).unwrap(), "312f332f51");
+        assert_eq!(tag_hex("memo", "é\nok", 250).unwrap(), "e90a6f6b");
+        assert!(tag_hex("label", "thirteen char", 12).is_err());
+        assert!(tag_hex("memo", "price €", 250).is_err(), "beyond U+00FF");
+        assert!(tag_hex("memo", "tab\there", 250).is_err());
     }
 }

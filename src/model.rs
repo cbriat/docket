@@ -337,6 +337,31 @@ pub struct Assignment {
     pub details_cmd: String,
 }
 
+/// One of PaperPlaza's tags on a paper (editor's submissions list): a
+/// coloured box with a short label; its memo and scope are read on demand.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Tag {
+    pub id: String,
+    /// The colour's name as the site's tag box names it ("Lime").
+    pub name: String,
+    pub background: String,
+    pub color: String,
+    pub label: String,
+}
+
+/// What the site's box shows for one tag (Label, Memo, Scope, …), in order.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TagDetails {
+    pub id: String,
+    pub label: String,
+    pub memo: String,
+    pub scope: String,
+    /// Every line of the box, as shown.
+    pub lines: Vec<[String; 2]>,
+    /// "My eyes only": the only tags Docket changes or deletes.
+    pub private: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Paper {
     /// Submission ID as used in hidden fields, e.g. "26-1234".
@@ -355,6 +380,8 @@ pub struct Paper {
     pub title: String,
     /// The title link of the workspace: downloads the manuscript of this version.
     pub download_cmd: String,
+    /// PaperPlaza's tags on the paper.
+    pub tags: Vec<Tag>,
 }
 
 #[derive(Clone, Debug, Serialize)]

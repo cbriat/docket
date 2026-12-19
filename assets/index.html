@@ -82,6 +82,7 @@ table.asg th:first-child { width: auto; }
 a { color: var(--accent); }
 header select { width: auto; max-width: 260px; padding: 5px 8px; }
 .viewer { background: var(--warn); color: #fff; font-weight: 650; font-size: 12px; padding: 2px 9px; border-radius: 999px; white-space: nowrap; }
+.ptag { display: inline-block; font-size: 12px; line-height: 18px; padding: 0 6px; border: 1px solid silver; border-radius: 3px; margin-left: 6px; vertical-align: 1px; }
 .chip { display: inline-block; font-size: 12px; font-weight: 500; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); margin-left: 6px; }
 button.chip { cursor: pointer; background: var(--panel); color: var(--text); }
 .chip.active { border-color: var(--accent); color: var(--accent); } .chip.problem { border-color: var(--danger); color: var(--danger); }
@@ -200,29 +201,25 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
   <h1>Docket</h1>
   <span id="viewerBadge" class="viewer hidden" title="Only viewing requests are sent to PaperPlaza; sending, canceling and changing are blocked">Viewer mode</span>
   <div class="ctx" id="ctx"></div>
+  <select id="hdrSite" class="hidden" style="width:auto" title="Site: switch without logging out"></select>
   <select id="hdrJournal" class="hidden" title="Journal"></select>
   <select id="hdrRole" class="hidden" title="Role"></select>
   <button id="btnReload" class="hidden">Reload from PaperPlaza</button>
   <button id="btnCal" title="Calendar (⇧⌘K)">Calendar</button>
   <button id="btnSettings" title="Settings">Settings</button>
-  <button id="btnLogout" class="hidden">Log out</button>
+  <button id="btnLogout" class="hidden" title="Log out of every site">Disconnect</button>
 </header>
 
 <main>
-  <section id="vLogin" class="card login hidden">
-    <h2>Log in to PaperPlaza</h2>
-    <div class="muted small">Same PIN/e-mail and password as on the site itself. Each site has its own accounts.</div>
-    <label for="site">Site</label>
-    <select id="site"></select>
-    <label for="loginId">PIN, login alias or e-mail</label>
-    <input id="loginId" type="text" autocomplete="username">
-    <label for="password">Password</label>
-    <input id="password" type="password" autocomplete="current-password">
-    <label class="inline"><input id="remember" type="checkbox"> <span id="rememberLabel">Save the password in the macOS Keychain</span></label>
+  <section id="vLogin" class="card login hidden" style="max-width:640px">
+    <h2>Connect</h2>
+    <div class="muted small">Your login on each site, as on the site itself (PIN, login alias or e-mail, and password). Docket connects to all the ticked sites at once; switch between them with the Site menu.</div>
+    <div id="acctRows"></div>
+    <label class="inline"><input id="remember" type="checkbox" checked> <span id="rememberLabel">Save the passwords typed here in the macOS Keychain</span></label>
     <label class="inline"><input id="viewerMode" type="checkbox"> Viewer mode — look only: nothing can be sent, canceled or changed</label>
     <div class="row" style="margin-top:16px">
-      <button class="primary" id="btnLogin">Log in</button>
-      <button class="link small hidden" id="btnForget">Forget the saved password</button>
+      <button class="primary" id="btnConnect">Connect</button>
+      <button class="hidden" id="btnLoginBack">Back</button>
     </div>
     <div class="err" id="loginErr"></div>
   </section>
@@ -242,7 +239,11 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
       <input type="search" id="q" placeholder="Search reviewer, paper, title…">
       <select id="fState"></select>
       <label class="inline" style="margin:0"><input type="checkbox" id="includeAll"> <span id="includeAllLabel">Papers with any status</span></label>
-      <label class="inline hidden" style="margin:0" id="allJournalsBox" title="Your review requests in every journal and conference of this site and of the other sites where your password is saved (IFAC, PaperCept…), each read in turn"><input type="checkbox" id="allJournals"> All journals and conferences</label>
+      <select id="scope" class="hidden" style="width:auto" title="Which review requests to list">
+        <option value="journal">This journal</option>
+        <option value="site">This site: all journals and conferences</option>
+        <option value="all" title="Also the other sites where your password is saved (IFAC, PaperCept…), read at the same time in the background">All sites</option>
+      </select>
       <span class="spacer"></span>
       <span class="muted" id="counts"></span>
       <button id="btnDecisions" class="hidden">Decisions</button>
@@ -250,6 +251,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
       <button id="btnPending" class="hidden">Site notes to approve</button>
       <button id="btnCsv">Export CSV</button>
     </div>
+    <div id="siteStatus" class="muted small hidden" style="margin:0 0 6px"></div>
     <div id="warnings" class="note err small hidden"></div>
     <div id="tableWrap"></div>
   </section>
@@ -299,7 +301,8 @@ function setMode(m) {
   const want = m === "editor" && prefs().table && prefs().table.filter;
   $("fState").value = want && FILTERS.editor.some(([v]) => v === want) ? want : (m === "editor" ? "open" : "all");
   $("includeAllLabel").textContent = m === "editor" ? "Papers with any status" : "Past reviews too";
-  $("allJournalsBox").classList.toggle("hidden", m !== "reviewer");
+  $("scope").classList.toggle("hidden", m !== "reviewer");
+  if (m !== "reviewer") $("siteStatus").classList.add("hidden");
   if (m !== "editor") $("btnDecisions").classList.add("hidden");
   $("q").placeholder = m === "editor" ? "Search reviewer, paper, title…" : "Search paper, title, authors, editor…";
 }
@@ -349,7 +352,7 @@ const NOTMAC = WIN || LINUX;
 const VAULT = WIN ? "Windows Credential Manager" : LINUX ? "system keyring" : "Keychain";
 const FILER = WIN ? "File Explorer" : LINUX ? "file manager" : "Finder";
 if (NOTMAC) {
-  $("rememberLabel").textContent = `Save the password in the ${WIN ? "Windows Credential Manager" : "system keyring"}`;
+  $("rememberLabel").textContent = `Save the passwords typed here in the ${WIN ? "Windows Credential Manager" : "system keyring"}`;
   $("btnCal").title = "Calendar";
 }
 const PARAMS = new URLSearchParams(location.search);
@@ -423,10 +426,16 @@ function show(view) { for (const v of ["vLogin", "vPick", "vMain"]) $(v).classLi
 function renderHeader() {
   syncMenus();
   const site = (S.sites || []).find((x) => x.host === S.site);
-  $("ctx").textContent = S.logged_in ? `${site ? site.name : S.site} · ${S.login_id}` : "";
+  // The site is in the Site menu; before it shows (and in the windows), here.
+  $("ctx").textContent = S.logged_in ? (VIEW ? `${site ? site.name : S.site} · ${S.login_id}` : S.login_id) : "";
   $("viewerBadge").classList.toggle("hidden", !(S.logged_in && S.viewer));
   $("btnLogout").classList.toggle("hidden", !S.logged_in);
   $("btnReload").classList.toggle("hidden", !S.role);
+  $("hdrSite").classList.toggle("hidden", !S.logged_in);
+  if (S.logged_in) {
+    $("hdrSite").innerHTML = (S.sites || []).filter((x) => x.used || x.open || x.host === S.site).map((x) => `<option value="${esc(x.host)}" ${x.host === S.site ? "selected" : ""}>${esc(x.name)}${x.host === S.site || x.open ? "" : " — not connected"}</option>`).join("")
+      + `<option value="">Accounts…</option>`;
+  }
   const menus = !!(S.logged_in && S.journal && $("vPick").classList.contains("hidden"));
   for (const id of ["hdrJournal", "hdrRole"]) $(id).classList.toggle("hidden", !menus);
   if (!menus) return;
@@ -461,6 +470,54 @@ async function switchJournal(code) {
   } catch (e) { say(e.message); renderHeader(); }
 }
 $("hdrRole").onchange = () => { if ($("hdrRole").value) openRole($("hdrRole").value).catch((e) => { say(e.message); renderHeader(); }); };
+// The password of one site (Site menu, none saved): connect it, then open it.
+function passwordFor(host) {
+  const x = (S.sites || []).find((y) => y.host === host) || { name: host };
+  openDialog(`Connect to ${x.name}`, `
+    <label for="pfLogin">PIN, login alias or e-mail</label><input type="text" id="pfLogin" autocomplete="username" value="${esc(x.login_id || "")}">
+    <label for="pfPw">Password</label><input id="pfPw" type="password" autocomplete="current-password">
+    <label class="inline"><input type="checkbox" id="pfRemember" checked> Save it in the ${esc(VAULT)}</label>
+    <div class="err" id="dErr"></div>`,
+    `<button id="dClose">Cancel</button><button class="primary" id="pfGo">Connect</button>`);
+  $("dClose").onclick = () => dlg.close();
+  ($("pfLogin").value ? $("pfPw") : $("pfLogin")).focus();
+  $("pfPw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("pfGo").click(); });
+  $("pfGo").onclick = async () => {
+    $("dErr").textContent = "";
+    const login_id = $("pfLogin").value.trim(), pw = $("pfPw").value, remember = $("pfRemember").checked;
+    if (!login_id || !pw) { $("dErr").textContent = "Give the login and the password."; return; }
+    try {
+      S = await api("account_save", { site: host, login_id, password: remember ? pw : "", use: true });
+      const r = await api("connect", { viewer: !!S.viewer, passwords: { [host]: pw }, remember }, `Connecting to ${x.name}…`);
+      S = r;
+      const me = (S.sites || []).find((y) => y.host === host) || {};
+      if (!me.open) { $("dErr").textContent = me.error || "Could not connect."; return; }
+      dlg.close();
+      await switchSite(host);
+    } catch (e) { $("dErr").textContent = e.message; }
+  };
+}
+// Another site, without logging out of this one: its login and list are kept,
+// so switching back shows them at once.
+$("hdrSite").onchange = () => switchSite($("hdrSite").value);
+async function switchSite(host) {
+  if (!host) { renderHeader(); return openSettings("accounts"); }
+  const x = (S.sites || []).find((y) => y.host === host) || { name: host };
+  try {
+    const r = await api("switch_site", { site: host }, `Opening ${x.name}…`);
+    if (r.need_login) {
+      // No saved password there: ask for it (the site open now stays as it is).
+      S = r;
+      renderHeader();
+      return passwordFor(host);
+    }
+    S = r;
+    papers = []; reviews = []; assignments = []; selected.clear(); updateBar();
+    stopProgress();
+    renderHeader();
+    await afterLogin(true);
+  } catch (e) { say(e.message); renderHeader(); }
+}
 
 // Several tabs: a new Docket tab (the icon near the clock on Windows opens one
 // each time) shows the list the open tab already read, without asking
@@ -496,52 +553,86 @@ async function boot() {
   S = await api("state");
   renderHeader();
   setInterval(() => { if (S.logged_in) loadAutoStatus(); }, 60000);
-  if (!S.logged_in && S.auto_login && S.has_saved_password) {
-    // Settings → Accounts: log in by itself with the password saved in the Keychain.
+  if (!S.logged_in && S.auto_login && (S.sites || []).some((x) => x.used && x.has_saved_password)) {
+    // Settings → Accounts: connect by itself with the passwords saved in the Keychain.
     try {
-      S = await api("login", { site: S.site, login_id: S.login_id, password: "", viewer: !!S.saved_viewer }, "Logging in…");
-      renderHeader();
-      return await afterLogin();
-    } catch (e) { showLogin(); $("loginErr").textContent = "Automatic login failed: " + e.message; return; }
+      await connect({ viewer: !!S.saved_viewer });
+      return;
+    } catch (e) { showLogin(); $("loginErr").textContent = "Automatic connection failed: " + e.message; return; }
   }
   if (!S.logged_in) return showLogin();
   await afterLogin();
 }
 
+// The accounts, as rows (start screen and Settings → Accounts): use, login, password.
+const SAVED_PW = `Saved in ${WIN ? "Windows" : LINUX ? "the keyring" : "the Keychain"} — leave empty`;
+function accountRows(buttons) {
+  return (S.sites || []).map((x) => `<div class="acct" data-acct="${esc(x.host)}" style="border-top:1px solid var(--line); padding:8px 0">
+    <div class="row" style="margin:0"><label class="inline" style="margin:0"><input type="checkbox" data-f="use" ${x.used || (!x.login_id && x.host === "css.paperplaza.net" && !(S.sites || []).some((y) => y.login_id)) ? "checked" : ""}> <strong>${esc(x.name)}</strong></label>
+      <span class="muted small">${esc(x.host)}</span><span class="spacer"></span>
+      <span class="small ${x.error ? "err" : "muted"}" data-f="status">${x.open ? "connected" : x.error ? esc(x.error) : x.has_saved_password ? "password saved" : x.login_id ? "no saved password" : ""}</span></div>
+    <div class="row" style="margin:4px 0 0"><input type="text" data-f="login" placeholder="PIN, login alias or e-mail" autocomplete="username" style="flex:1" value="${esc(x.login_id || "")}">
+      <input data-f="pw" type="password" autocomplete="current-password" style="flex:1" placeholder="${x.has_saved_password ? SAVED_PW : "Password"}">
+      ${buttons ? `<button class="small" data-act="save">Save</button><button class="small" data-act="test">Test</button>${x.has_saved_password ? `<button class="link small" data-act="forget">Forget the password</button>` : ""}` : ""}</div></div>`).join("");
+}
+const accountOf = (el) => ({ site: el.dataset.acct, login_id: el.querySelector('[data-f="login"]').value.trim(), password: el.querySelector('[data-f="pw"]').value, use: el.querySelector('[data-f="use"]').checked });
+
 function showLogin() {
   show("vLogin");
-  $("site").innerHTML = (S.sites || []).map((x) => `<option value="${esc(x.host)}" ${x.host === S.site ? "selected" : ""}>${esc(x.name)} — ${esc(x.host)}</option>`).join("");
-  fillSiteLogin();
+  $("acctRows").innerHTML = accountRows(false);
+  // Already connected (the start screen opened from elsewhere): Back returns.
+  $("btnLoginBack").classList.toggle("hidden", !S.logged_in);
   $("viewerMode").checked = !!S.saved_viewer;
-  ($("loginId").value ? $("password") : $("loginId")).focus();
+  const first = [...document.querySelectorAll("#acctRows input[data-f=login], #acctRows input[data-f=pw]")].find((i) => i.dataset.f === "login" ? !i.value : !i.placeholder.startsWith("Saved") && i.closest(".acct").querySelector('[data-f="use"]').checked);
+  if (first) first.focus();
+  for (const i of document.querySelectorAll("#acctRows input")) i.addEventListener("keydown", (e) => { if (e.key === "Enter") $("btnConnect").click(); });
 }
-function fillSiteLogin() {
-  const x = (S.sites || []).find((y) => y.host === $("site").value) || {};
-  $("loginId").value = x.login_id || "";
-  $("password").value = "";
-  $("password").placeholder = x.has_saved_password ? `Saved in ${WIN ? "Windows" : LINUX ? "the keyring" : "the Keychain"} — leave empty` : "";
-  $("btnForget").classList.toggle("hidden", !x.has_saved_password);
-}
-$("site").onchange = fillSiteLogin;
 
-$("btnLogin").onclick = async () => {
+// Connect to every site in use; sites with no saved password ask for one.
+async function connect(opts) {
+  const r = await api("connect", opts, "Connecting…");
+  const was = S.logged_in;
+  S = r;
+  const missing = r.need_password || [], failed = (S.sites || []).filter((x) => x.used && x.error && !x.open);
+  const notes = [...missing.map((x) => `${x.name}: type its password`), ...failed.map((x) => `${x.name}: ${x.error}`)];
+  if (!S.logged_in) { showLogin(); $("loginErr").textContent = notes.join(" · "); return; }
+  if (!was) { papers = []; reviews = []; assignments = []; selected.clear(); updateBar(); stopProgress(); }
+  renderHeader();
+  if (notes.length) say(`Connected, except:\n${notes.join("\n")}\n\nChoose the site in the Site menu to try again.`);
+  if (!was) await afterLogin();
+}
+
+$("btnConnect").onclick = async () => {
   $("loginErr").textContent = "";
   try {
-    S = await api("login", { site: $("site").value, login_id: $("loginId").value.trim(), password: $("password").value, remember: $("remember").checked, viewer: $("viewerMode").checked }, "Logging in…");
-    $("password").value = "";
-    renderHeader();
-    if (S.warning) say(S.warning);
-    await afterLogin();
+    const remember = $("remember").checked, passwords = {};
+    for (const el of document.querySelectorAll("#acctRows .acct")) {
+      const a = accountOf(el), x = (S.sites || []).find((y) => y.host === a.site) || {};
+      if (a.use && a.login_id && a.password) passwords[a.site] = a.password;
+      if (a.login_id !== (x.login_id || "") || a.use !== !!x.used || (remember && a.password)) {
+        S = await api("account_save", { ...a, password: remember ? a.password : "" });
+      }
+    }
+    if (!(S.sites || []).some((x) => x.used)) { $("loginErr").textContent = "Tick a site and give its login."; return; }
+    await connect({ viewer: $("viewerMode").checked, passwords, remember });
   } catch (e) { $("loginErr").textContent = e.message; }
 };
-$("password").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btnLogin").click(); });
-$("btnForget").onclick = async () => { const site = $("site").value; S = await api("forget", { site }); S.site = site; showLogin(); };
-$("btnLogout").onclick = async () => { S = await api("logout", {}, "Logging out…"); papers = []; reviews = []; assignments = []; selected.clear(); renderHeader(); updateBar(); showLogin(); };
-$("btnReload").onclick = () => load();
+
+$("btnLoginBack").onclick = () => { $("loginErr").textContent = ""; renderHeader(); if (S.role) { show("vMain"); render(); } else showPicker(); };
+
+$("btnLogout").onclick = async () => { stopProgress(); S = await api("logout", {}, "Disconnecting…"); papers = []; reviews = []; assignments = []; selected.clear(); renderHeader(); updateBar(); showLogin(); };
+$("btnReload").onclick = () => load(false, true);
 $("includeAll").onchange = () => load();
-// Reviewer: every journal's requests in one list (kept in this browser).
-const allJournalsOn = () => { try { return localStorage.getItem("docket.reviewer.all") === "1"; } catch { return false; } };
-$("allJournals").onchange = () => { try { localStorage.setItem("docket.reviewer.all", $("allJournals").checked ? "1" : "0"); } catch { /* not kept */ } load(); };
+// Reviewer: which requests to list (kept in this browser): this journal, this
+// site, or every site ("All journals and conferences" before meant every site).
+function scopeNow() {
+  try {
+    const v = localStorage.getItem("docket.reviewer.scope");
+    if (v) return v;
+    return localStorage.getItem("docket.reviewer.all") === "1" ? "all" : "journal";
+  } catch { return "journal"; }
+}
+$("scope").onchange = () => { try { localStorage.setItem("docket.reviewer.scope", $("scope").value); } catch { /* not kept */ } load(true); };
 // A reviewer row: by journal and review ID (IDs may repeat across journals).
 const aKey = (a) => `${a.site || ""}|${a.journal}|${a.review_id}`;
 const aFind = (k) => assignments.find((x) => aKey(x) === k) || assignments.find((x) => x.review_id === k);
@@ -550,10 +641,13 @@ const journalName = (code) => ((S.journals || []).find((j) => j.code === code) |
 const venueOf = (a) => a.venue || journalName(a.journal);
 const aReq = (a) => ({ review_id: a.review_id, journal: a.journal, site: a.site || "" });
 
-async function afterLogin() {
+async function afterLogin(fromCache) {
   if (prefs().table) $("includeAll").checked = !!prefs().table.include_all;
-  if (!S.journal && S.saved_journal && (S.journals || []).some((j) => j.code === S.saved_journal)) {
-    try { S = await api("journal", { code: S.saved_journal }, "Opening " + S.saved_journal.toUpperCase() + "…"); } catch (e) { /* fall through to the picker */ }
+  // The journal last used on this site, or the only one there is.
+  const only = (S.journals || []).length === 1 ? S.journals[0].code : "";
+  const code = S.saved_journal && (S.journals || []).some((j) => j.code === S.saved_journal) ? S.saved_journal : only;
+  if (!S.journal && code) {
+    try { S = await api("journal", { code }, "Opening " + code.toUpperCase() + "…"); } catch (e) { /* fall through to the picker */ }
   }
   if (S.journal && !S.role) {
     const roles = S.roles || [];
@@ -561,7 +655,7 @@ async function afterLogin() {
     if (pick) { try { S = await api("role", { command: pick.command }, "Opening the " + pick.label + " workspace…"); } catch (e) { /* picker */ } }
   }
   renderHeader();
-  if (S.role) return load(await otherTab);
+  if (S.role) return load(fromCache === true || await otherTab);
   showPicker();
 }
 
@@ -593,14 +687,17 @@ $("btnPick").onclick = async () => {
 let asOf = "";
 const asOfNote = () => asOf ? ` · as read at ${asOf} (Reload from PaperPlaza to update)` : "";
 
-async function load(fromCache) {
+// fromCache: the list already read, if it is the one asked for; refresh: also
+// read again the other sites of "All sites" (otherwise their last reading is kept).
+async function load(fromCache, refresh) {
   try {
     const reviewer = S.role && S.role.kind === "reviewer";
     const include_all = $("includeAll").checked;
-    const all_journals = reviewer && allJournalsOn();
-    $("allJournals").checked = all_journals;
-    let j = fromCache === true ? await api("load", { include_all, all_journals, cached: true }) : null;
-    if (!j || !j.cached) j = await api("load", { include_all, all_journals }, reviewer ? `Reading your review requests from ${all_journals ? "every journal and site (one after the other)" : "PaperPlaza"}…` : "Reading your papers and reviews from PaperPlaza…");
+    const scope = reviewer ? scopeNow() : "journal";
+    $("scope").value = scope;
+    const here = siteName();
+    let j = fromCache === true ? await api("load", { include_all, scope, cached: true }) : null;
+    if (!j || !j.cached) j = await api("load", { include_all, scope, refresh: !!refresh }, reviewer ? `Reading your review requests from ${scope === "journal" ? (S.journal ? S.journal.name : here) : `every journal and conference of ${here}`}…` : `Reading your papers and reviews from ${here}…`);
     asOf = j.cached ? j.as_of : "";
     setMode(j.mode);
     papers = j.papers || []; reviews = j.reviews || []; assignments = j.assignments || [];
@@ -609,10 +706,39 @@ async function load(fromCache) {
     await loadSchedules();
     await loadMemos();
     for (const id of [...selected]) if (!reviews.some((r) => r.review_id === id)) selected.delete(id);
-    $("warnings").innerHTML = (j.warnings || []).map((w) => `<div>${esc(w)}</div>`).join("");
-    $("warnings").classList.toggle("hidden", !(j.warnings || []).length);
+    showWarnings(j.warnings);
+    showSites(j);
     show("vMain"); render();
   } catch (e) { say(e.message); }
+}
+
+const siteName = () => ((S.sites || []).find((x) => x.host === S.site) || {}).name || "PaperPlaza";
+function showWarnings(ws) {
+  $("warnings").innerHTML = (ws || []).map((w) => `<div>${esc(w)}</div>`).join("");
+  $("warnings").classList.toggle("hidden", !(ws || []).length);
+}
+// "All sites": each other site's state, and the rows that arrive from them.
+let progressTimer = null;
+function stopProgress() { clearTimeout(progressTimer); progressTimer = null; }
+function showSites(j) {
+  const sites = j.mode === "reviewer" && j.scope === "all" ? (j.sites || []) : [];
+  $("siteStatus").innerHTML = sites.map((x) => `<strong>${esc(x.name)}</strong>: ${x.reading ? `reading…`
+    : x.failed ? "could not be read" : x.count === null || x.count === undefined ? "not read" : `${x.count} row${x.count === 1 ? "" : "s"} · read at ${esc(x.at || "")}`}`).join(" · ");
+  $("siteStatus").classList.toggle("hidden", !sites.length);
+  stopProgress();
+  if (j.pending) progressTimer = setTimeout(pollProgress, 1500);
+}
+async function pollProgress() {
+  progressTimer = null;
+  if (mode !== "reviewer") return;
+  try {
+    const j = await api("progress");
+    if (j.mode !== "reviewer") return;
+    assignments = j.assignments || [];
+    showWarnings(j.warnings);
+    showSites(j);
+    render();
+  } catch (e) { progressTimer = setTimeout(pollProgress, 5000); }
 }
 
 // Which version a review is of: the paper's own versions, or a previous submission's.
@@ -659,7 +785,7 @@ const fmt = (d) => d ? new Date(d + "T12:00:00").toLocaleDateString(undefined, {
 
 function renderAssignments() {
   const shown = assignments.filter(matchesA);
-  const many = new Set(assignments.map((a) => a.journal)).size > 1 || (mode === "reviewer" && $("allJournals").checked);
+  const many = new Set(assignments.map((a) => a.journal)).size > 1 || (mode === "reviewer" && scopeNow() !== "journal");
   const where = many ? "any journal" : S.journal ? S.journal.name : "this journal";
   $("counts").textContent = `${shown.length} of ${assignments.length} review requests shown${asOfNote()}`;
   if (!assignments.length) {
@@ -749,7 +875,7 @@ function render() {
     const tally = tallyOf(reviews.filter((r) => r.paper_id === p.id));
     h += `<tr class="paper" data-pid="${esc(p.id)}"><td><button class="tog" data-fold="${esc(p.id)}" title="${shut ? "Show" : "Hide"} the reviews">${shut ? "+" : "−"}</button></td>
       <td><input type="checkbox" data-paper="${esc(p.id)}" ${allSel ? "checked" : ""} ${rs.length || qs.length ? "" : "disabled"}></td>
-      <td colspan="5">${esc(p.number)} — ${esc(p.title)}${schedChip(p.id)}
+      <td colspan="5">${esc(p.number)} — ${esc(p.title)}${tagChips(p)}${schedChip(p.id)}
       ${shut ? `<span class="meta small"> · ${rs.length} review${rs.length === 1 ? "" : "s"} shown${tally ? ` (${esc(tally)})` : ""}${qs.length ? ` · ${qs.length} queued` : ""}</span>` : ""}<div class="meta small">${esc(p.kind)} · ${esc(p.status)} · decision due ${esc(p.next_due)} · editor ${esc(p.editor)}
       ${decisionReady(p) ? `· <span class="badge s-ready">Ready for a decision</span> <button class="link small" data-decide="${esc(p.id)}">Prepare the decision…</button>` : ""}
       · <button class="link small" data-auto="${esc(p.id)}">${earlierToAsk(p) ? `Re-invite earlier reviewers or find others…` : "Find reviewers and invite…"}</button>
@@ -1281,6 +1407,7 @@ function paperMenu(e, pid) {
     { label: "Past decisions and messages…", run: () => historyWindow(pid) },
     { label: "Revision check…", disabled: p && previousRound(p) ? "" : "No earlier version or submission", run: () => revisionWindow(pid) },
     { label: "Refresh this paper", disabled: refreshing.has(pid) ? "Being read again" : "", run: () => refreshPaper(pid) },
+    ...(showTags() ? [{ label: `Tags${p && p.tags && p.tags.length ? ` (${p.tags.length})` : ""}…`, run: () => tagsForm(pid) }] : []),
     { label: `Message the senior editor${p && p.editor ? ` (${p.editor.replace(/\s*\(\d+\)\s*$/, "")})` : ""}…`, disabled: viewerNote(), run: () => staffWindow(pid) },
     { label: folded.has(pid) ? "Show its reviews" : "Hide its reviews", run: () => { folded.has(pid) ? folded.delete(pid) : folded.add(pid); saveFolded(); render(); } },
     "-",
@@ -1854,6 +1981,61 @@ async function staffForm(pid) {
 // ------------------------------------------------- automatic invitations
 const schedFor = (pid) => schedules.find((s) => S.journal && s.journal === S.journal.code && s.paper_id === pid && s.state !== "done")
   || schedules.find((s) => S.journal && s.journal === S.journal.code && s.paper_id === pid);
+// PaperPlaza's tags on a paper (Settings → General → Table can hide them).
+const TAG_COLOURS = [["Red", "red", "white"], ["White", "white", "black"], ["Blue", "blue", "white"], ["Orange", "orange", "black"], ["Maroon", "maroon", "white"],
+  ["Aquamarine", "aqua", "black"], ["Black", "black", "white"], ["Yellow", "yellow", "black"], ["Gray", "darkslategray", "white"], ["Lime", "lime", "black"]];
+const showTags = () => !(prefs().table && prefs().table.hide_tags);
+const tagBox = (t) => `<span class="ptag" style="background:${esc(t.background)}; color:${esc(t.color)}">${esc(t.label)}</span>`;
+const tagChips = (p) => showTags() ? (p.tags || []).map((t) => tagBox(t).replace('class="ptag"', 'class="ptag" title="PaperPlaza tag: right-click the paper → Tags…"')).join("") : "";
+function tagsForm(pid) {
+  const p = papers.find((x) => x.id === pid);
+  if (!p) return;
+  const tags = p.tags || [];
+  openDialog(`Tags of ${p.number}`, `
+    <div class="note small">PaperPlaza's tags on this paper. Docket writes them seen by you only (“My eyes only”); a tag others can see is changed on PaperPlaza.</div>
+    ${tags.length ? tags.map((t) => `<div style="margin:8px 0">${tagBox(t).replace("margin-left: 6px", "")} <span class="small muted" data-tgd="${esc(t.id)}">reading…</span></div>`).join("") : `<div class="muted small">No tags yet.</div>`}
+    <h4 id="tgHead" style="margin:16px 0 4px">New tag</h4>
+    <div class="row"><select id="tgColour" style="width:auto">${TAG_COLOURS.map(([n, bg, fg]) => `<option value="${n}" style="background:${bg}; color:${fg}">${n}</option>`).join("")}</select>
+      <input type="text" id="tgLabel" maxlength="12" placeholder="Label (at most 12 characters)" style="width:240px"></div>
+    <label for="tgMemo">Memo <span class="muted small">(optional, at most 250 characters)</span></label>
+    <textarea id="tgMemo" rows="3" maxlength="250"></textarea>
+    <input type="hidden" id="tgId">
+    <div class="err" id="dErr"></div>`,
+    `<button id="dClose">Close</button><button id="tgNew" class="hidden">New tag instead</button><button class="primary" id="tgSave" ${viewerNote() ? `disabled title="${esc(viewerNote())}"` : ""}>Save on PaperPlaza</button>`);
+  $("dClose").onclick = () => dlg.close();
+  const fresh = (r) => { papers = r.papers || papers; render(); tagsForm(pid); };
+  const fill = (t, d) => {
+    $("tgId").value = t ? t.id : "";
+    $("tgColour").value = t && t.name ? t.name : "Red";
+    $("tgLabel").value = t ? t.label : "";
+    $("tgMemo").value = d ? d.memo : "";
+    $("tgHead").textContent = t ? `Change the tag “${t.label}”` : "New tag";
+    $("tgNew").classList.toggle("hidden", !t);
+  };
+  $("tgNew").onclick = () => fill(null, null);
+  for (const t of tags) {
+    api("tag_details", { tag_id: t.id }).then((d) => {
+      const el = document.querySelector(`[data-tgd="${CSS.escape(t.id)}"]`);
+      if (!el) return;
+      el.innerHTML = d.lines.filter(([k]) => k !== "Label").map(([k, v]) => `${esc(k)}: ${esc(v || "—")}`).join(" · ")
+        + (d.private && !viewerNote() ? ` <button class="link small" data-tge="${esc(t.id)}">Change</button> <button class="link small" data-tgx="${esc(t.id)}">Delete</button>` : "");
+      const e = el.querySelector("[data-tge]"), x = el.querySelector("[data-tgx]");
+      if (e) e.onclick = () => fill(t, d);
+      if (x) x.onclick = async () => {
+        if (!(await ask(`Delete the tag “${t.label}” of ${p.number} on PaperPlaza?`, "Delete"))) return;
+        try { fresh(await api("tag_delete", { paper_id: pid, tag_id: t.id }, "Deleting the tag on PaperPlaza…")); } catch (err) { $("dErr").textContent = err.message; }
+      };
+    }).catch((err) => { const el = document.querySelector(`[data-tgd="${CSS.escape(t.id)}"]`); if (el) el.textContent = err.message; });
+  }
+  $("tgSave").onclick = async () => {
+    $("dErr").textContent = "";
+    if (!$("tgLabel").value.trim()) { $("dErr").textContent = "Give the tag a label."; return; }
+    try {
+      fresh(await api("tag_save", { paper_id: pid, tag_id: $("tgId").value, colour: $("tgColour").value, label: $("tgLabel").value, memo: $("tgMemo").value }, "Saving the tag on PaperPlaza…"));
+    } catch (err) { $("dErr").textContent = err.message; }
+  };
+}
+
 function schedChip(pid) {
   const s = schedFor(pid);
   if (!s) return "";
@@ -2414,7 +2596,8 @@ async function settingsForm(tab, msg) {
       <div class="muted small">For these, Docket reads the open list again at each check (Automation → check interval) while it is logged in: the journal's reviews as an editor, your review requests (in every journal if “All journals” is ticked) as a reviewer.</div></div>
       <h3>Table</h3>
       <div class="row"><label class="inline">Show at first <select id="sFilter" style="width:auto">${FILTERS.editor.map(([v, l]) => opt(v, c.table.filter || "open", l)).join("")}</select></label>
-        <label class="inline"><input type="checkbox" id="sAll" ${ck(c.table.include_all)}> Papers with any status</label></div>`,
+        <label class="inline"><input type="checkbox" id="sAll" ${ck(c.table.include_all)}> Papers with any status</label>
+        <label class="inline"><input type="checkbox" id="sTags" ${ck(!c.table.hide_tags)}> Show PaperPlaza's tags on papers</label></div>`,
     automation: `
       <label class="inline"><input type="checkbox" id="sPaused" ${ck(a.paused)}> <strong>Pause all automation</strong> (automatic invitations and site notes)</label>
       <div class="row" style="margin-top:6px"><label class="inline">Check every <select id="sEvery" style="width:auto">${[15, 30, 60].map((m) => opt(m, a.every_minutes, m + " minutes")).join("")}</select></label>
@@ -2469,11 +2652,14 @@ async function settingsForm(tab, msg) {
       <h3>Calendar</h3>
       <label class="inline"><input type="checkbox" id="mCalSet" ${ck(c.message_defaults.calendar !== false)}> Show a calendar beside messages, to look up dates and insert them</label>`,
     accounts: `
-      <h3>Logins</h3>
-      ${(S.sites || []).map((x) => `<div class="row"><span style="min-width:260px">${esc(x.name)} <span class="muted small">${esc(x.host)}</span></span>
-        <span>${x.login_id ? esc(x.login_id) : `<span class="muted">not used yet</span>`}</span>
-        ${x.has_saved_password ? `<button class="link small" data-forget="${esc(x.host)}">Forget the saved password</button>` : x.login_id ? `<span class="muted small">no saved password</span>` : ""}</div>`).join("")}
-      <label class="inline" style="margin-top:10px"><input type="checkbox" id="aAuto" ${ck(c.auto_login)}> Log in automatically when Docket starts (with the saved password)</label>
+      <h3>Accounts</h3>
+      <div class="muted small">Your login on each site. Connect logs in to every ticked site at once. Passwords are kept in the ${esc(VAULT)}, never in a file. Each row is saved with its own Save button.</div>
+      <div id="aRows">${accountRows(true)}</div>
+      <label class="inline" style="margin-top:10px"><input type="checkbox" id="aAuto" ${ck(c.auto_login)}> Connect automatically when Docket starts (with the saved passwords)</label>
+      <h3>Simultaneous logins</h3>
+      <div class="muted small">Tests once whether the site open now lets Docket use two logins of your account at the same time (to read it faster later). Both log in in viewer mode, only read pages, and log out at the end.</div>
+      <div class="row"><button id="aTestLogins" ${S.logged_in ? "" : "disabled"}>Test simultaneous logins</button></div>
+      <div id="aTestOut" class="small" style="white-space:pre-wrap"></div>
       <label class="inline"><input type="checkbox" id="aViewer" ${ck(c.viewer)}> Viewer mode at login (look only: nothing is sent)</label>
       <h3>Settings</h3>
       <div class="row"><button id="aExport">Export settings…</button><button id="aImport">Import settings…</button><button id="aFolder">Open the settings folder</button></div>
@@ -2500,7 +2686,7 @@ async function settingsForm(tab, msg) {
       ...(NATIVE ? { dock: $("sDock").value } : {}),
       notify: { invitations: $("sNInv").checked, notes: $("sNNotes").checked, problems: $("sNProb").checked,
         received: $("sNRec").checked, overdue: $("sNLate").checked, ready: $("sNReady").checked, mine: $("sNMine").checked },
-      table: { filter: $("sFilter").value, include_all: $("sAll").checked },
+      table: { filter: $("sFilter").value, include_all: $("sAll").checked, hide_tags: !$("sTags").checked },
       automation: { paused: $("sPaused").checked, every_minutes: num("sEvery"), hours: $("sHours").checked ? [num("sFrom"), num("sTo")] : null, weekdays_only: $("sWeek").checked },
       invite_defaults: { needed: num("iNeeded"), at_once: num("iAtOnce"), no_answer_days: $("iNoAns").checked ? num("iDays") : 0, attach: $("iAttach").checked, copy: $("iCopy").checked },
       message_defaults: { cc: $("mCc").value.trim(), copy_me: $("mCopy").checked, do_not_archive: $("mNoArch").checked, my_eyes_only: $("mEyes").checked, calendar: $("mCalSet").checked },
@@ -2560,12 +2746,38 @@ async function settingsForm(tab, msg) {
     try { await api("notes_remove_place", { site: b.dataset.rmSite, journal: b.dataset.rmJournal }); tell("settings"); await loadAutoStatus(); settingsForm("automation", "Removed."); }
     catch (e) { $("dErr").textContent = e.message; }
   };
-  for (const b of document.querySelectorAll("[data-forget]")) b.onclick = async () => {
-    if (!(await ask(`Forget the password saved for ${b.dataset.forget}?`, "Forget"))) return;
-    try { S = await api("forget", { site: b.dataset.forget }); settingsForm("accounts", `The saved password was removed from the ${VAULT}.`); } catch (e) { $("dErr").textContent = e.message; }
-  };
+  // Accounts: each row saved, tested or forgotten by itself.
+  for (const el of document.querySelectorAll("#aRows .acct")) {
+    const status = el.querySelector('[data-f="status"]');
+    const said = (t, bad) => { status.textContent = t; status.className = `small ${bad ? "err" : "muted"}`; };
+    for (const b of el.querySelectorAll("button[data-act]")) b.onclick = async () => {
+      const a = accountOf(el);
+      try {
+        if (b.dataset.act === "save") {
+          S = await api("account_save", a);
+          if (S.warning) return said(S.warning, true);
+          settingsForm("accounts", `${(S.sites.find((x) => x.host === a.site) || {}).name || a.site}: saved.${a.use ? " Connect (or choose it in the Site menu) to use it." : ""}`);
+          tell("settings");
+        } else if (b.dataset.act === "test") {
+          said("testing…");
+          const r = await api("account_test", a, "Testing the login…");
+          said(`the login works (${r.places} journal${r.places === 1 ? "" : "s"} or conference${r.places === 1 ? "" : "s"} on the Access page)`);
+        } else if (await ask(`Forget the password saved for ${a.site}?`, "Forget")) {
+          S = await api("forget", { site: a.site });
+          settingsForm("accounts", `The saved password was removed from the ${VAULT}.`);
+        }
+      } catch (e) { said(e.message, true); }
+    };
+  }
   $("mTpl").onclick = () => leave(() => templatesForm(() => settingsForm("messages")));
   $("aExport").onclick = exportSettings;
+  $("aTestLogins").onclick = async () => {
+    $("aTestOut").textContent = "";
+    try {
+      const r = await api("test_logins", {}, "Testing two logins at once…");
+      $("aTestOut").textContent = `${r.site}:\n` + r.lines.join("\n");
+    } catch (e) { $("aTestOut").textContent = e.message; }
+  };
   // In the app, importing happens in the main window (it logs out).
   $("aImport").onclick = () => leave(() => { if (VIEW) { native({ cmd: "command", data: "settings-import" }); native({ cmd: "close" }); } else importSettings(); });
   $("aFolder").onclick = () => api("reveal_settings").catch((e) => { $("dErr").textContent = e.message; });

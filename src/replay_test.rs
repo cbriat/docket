@@ -1209,7 +1209,8 @@ fn review_pages() {
     let inv = crate::papercept::parse_invitation(&read(&x("invitation.file"), "confirmreview.pl"));
     assert_eq!((inv.review_id.as_str(), inv.number.as_str(), inv.deadline.as_str(), inv.kind.as_str(), inv.manuscript_cmd.as_str()),
                (x("invitation.review_id").as_str(), x("invitation.number").as_str(), x("invitation.deadline").as_str(), x("invitation.kind").as_str(), x("invitation.manuscript").as_str()));
-    assert!(!inv.title.is_empty() && !inv.abstract_text.is_empty() && !inv.requested_by.is_empty());
+    assert!(!inv.title.is_empty() && !inv.requested_by.is_empty());
+    assert!(inv.keywords.len() > "Keywords".len() && inv.abstract_text.len() > 100, "the texts under the headings, not the headings");
     // The workspace rows: an invitation, then the same review once accepted.
     let rid = x("invitation.review_id");
     let pending = crate::papercept::parse_assignments(&read(&x("invitation.pending"), "reviewerspace.pl"), "tac");
@@ -1218,6 +1219,32 @@ fn review_pages() {
     let open = crate::papercept::parse_assignments(&read(&x("invitation.open"), "reviewerspace.pl"), "tac");
     let a = open.iter().find(|a| a.review_id == rid).unwrap();
     assert!(a.state.starts_with("Confirmed") && !a.other_actions.contains(&format!("Confirm{rid}")) && a.other_actions.contains(&format!("Review{rid}")));
+
+    // Another journal's form (Automatica, on ifac-sms.org): drop-down questions, a choice already made.
+    let read_aut = |f: &str, script: &str| {
+        let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/{f}")).unwrap()).0.into_owned();
+        crate::page::Page::parse(&format!("https://ifac-sms.org/journals/automatica/scripts/{script}"), html)
+    };
+    let page = read_aut(&x("other_form.file"), "reviewform.pl");
+    let form = crate::papercept::parse_review_form(&page).unwrap();
+    assert_eq!(form.review_id, x("other_form.review_id"));
+    assert_eq!(form.fields.len(), xn("other_form.fields"));
+    for (kind, key) in [("select", "select"), ("radio", "radio"), ("textarea", "textarea"), ("file", "file_fields")] {
+        assert_eq!(form.fields.iter().filter(|f| f.kind == kind).count(), xn(&format!("other_form.{key}")), "{kind}");
+    }
+    assert_eq!(form.fields.iter().filter(|f| f.required.is_some()).count(), xn("other_form.required"), "drop-downs are checked too");
+    assert!(form.fields.iter().filter(|f| f.kind == "select").all(|f| f.options.first().is_some_and(|o| o.value.is_empty()) && f.value.is_empty()));
+    assert!(form.fields.iter().all(|f| !f.label.is_empty() && !f.section.is_empty()));
+    assert_eq!(form.fields.iter().filter(|f| !f.value.is_empty()).count(), 1, "the paper type is chosen already");
+    assert!(form.can_save && form.can_submit && form.copy_box.is_some());
+    assert_eq!(page.form().unwrap().field_list(), x("other_form.field_list"));
+    let inv = crate::papercept::parse_invitation(&read_aut(&x("other_invitation.file"), "confirmreview.pl"));
+    assert_eq!((inv.review_id.as_str(), inv.number.as_str(), inv.deadline.as_str(), inv.kind.as_str(), inv.manuscript_cmd.as_str()),
+               (x("other_invitation.review_id").as_str(), x("other_invitation.number").as_str(), x("other_invitation.deadline").as_str(), x("other_invitation.kind").as_str(), x("other_invitation.manuscript").as_str()));
+    assert!(inv.keywords.len() > "Keywords".len() && inv.abstract_text.len() > 100);
+    let after = crate::papercept::parse_assignments(&read_aut(&x("other_invitation.after"), "reviewerspace.pl"), "automatica");
+    let a = after.iter().find(|a| a.review_id == inv.review_id).unwrap();
+    assert!(a.state.starts_with("Confirmed") && a.other_actions.contains(&format!("Review{}", inv.review_id)));
 }
 
 #[test]
@@ -1292,4 +1319,30 @@ fn review_replay() {
     let _ = s.answer_invitation(&rid, true, "Happy to help.");
     let sent = posted(before);
     assert!(sent.iter().any(|b| b.contains("Decision=Accept") && b.contains("Cover_note=Happy+to+help.") && b.contains("Command=Submit")), "{sent:?}");
+}
+
+#[test]
+#[ignore]
+fn tag_pages() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/{}", x("tags.file"))).unwrap()).0.into_owned();
+    let page = crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/workspace.pl", html);
+    let papers = crate::papercept::parse_workspace(&page);
+    let tags: Vec<&crate::model::Tag> = papers.iter().flat_map(|p| &p.tags).collect();
+    assert_eq!(tags.len(), xn("tags.count"));
+    assert!(tags.iter().all(|t| !t.id.is_empty() && t.id.chars().all(|c| c.is_ascii_digit()) && !t.label.is_empty() && !t.name.is_empty() && !t.background.is_empty()));
+    // A paper awaiting the decision ("Decision" instead of "Reviews") is listed too.
+    let d = papers.iter().find(|p| p.id == x("tags.decision_paper")).expect("the paper awaiting a decision");
+    assert!(d.reviews_cmd.starts_with("Decision") && !d.tags.is_empty(), "{d:?}");
+    let p = papers.iter().find(|p| p.id == x("tags.paper")).unwrap();
+    assert!(p.tags.iter().any(|t| t.id == x("tags.id") && t.label == x("tags.label")));
+    // Where the tags are saved: the page's own script.
+    let (url, token, pin, uid) = crate::papercept::tag_context_in(&page).unwrap();
+    assert!(url.ends_with("/journals/tac/scripts/tags_aja.pl") && !token.is_empty() && uid.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(pin, x("tags.pin"));
+    assert_eq!(Some(token), page.hidden("Token"), "the session token of the page");
+    // The box the site shows for that tag (saved open on the page).
+    let d = crate::papercept::parse_tag_box(&page, &x("tags.id"));
+    assert_eq!(d.label, x("tags.label"));
+    assert!(d.private && d.memo.is_empty() && d.lines.len() >= 4, "{d:?}");
 }
