@@ -499,6 +499,7 @@ fn build_menu() -> Result<(Menu, Menus)> {
         &[
             &MenuItem::with_id(SHOW_MAIN, "Main Window", true, cmd(Modifiers::META, Code::Digit1)),
             &MenuItem::with_id(format!("{PAGE}calendar"), "Calendar", true, cmd(shift, Code::KeyK)),
+            &MenuItem::with_id(format!("{PAGE}timeline"), "Timeline", true, cmd(shift, Code::KeyL)),
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::minimize(None),
             &PredefinedMenuItem::maximize(Some("Zoom")),
@@ -694,7 +695,7 @@ impl Shell {
     fn page_command(&mut self, target: &EventLoopWindowTarget<UserEvent>, command: &str) {
         let (action, arg) = command.split_once(':').unwrap_or((command, ""));
         // These open their own window, or need none.
-        if !["settings", "pause-all", "site", "calendar"].contains(&action) {
+        if !["settings", "pause-all", "site", "calendar", "timeline"].contains(&action) {
             self.show_main(target);
         }
         self.send_menu(self.main, action, arg);

@@ -17,6 +17,8 @@ mod templates;
 mod notes;
 mod memos;
 mod history;
+mod sitecache;
+mod timeline;
 mod alerts;
 mod ics;
 mod letters;

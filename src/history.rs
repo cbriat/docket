@@ -8,7 +8,7 @@
 //! folder (and in a settings export); nothing is sent anywhere.
 
 use crate::creds;
-use crate::model::{Review, ReviewDates, state_is_open};
+use crate::model::{LogEvent, Review, ReviewDates, state_is_open};
 use anyhow::Result;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,10 @@ pub struct Seen {
     pub recommendation: String,
     pub first_seen: Option<NaiveDate>,
     pub last_seen: Option<NaiveDate>,
+    /// From the paper's Log: when the reviewer answered the request, and
+    /// how ("accepted" or "declined").
+    pub answered: Option<NaiveDate>,
+    pub answer: String,
 }
 
 /// Seen review requests by "site|journal|review id".
@@ -56,7 +60,7 @@ fn path() -> std::path::PathBuf {
     creds::config_dir().join("history.json")
 }
 
-fn key(site: &str, journal: &str, review_id: &str) -> String {
+pub fn key(site: &str, journal: &str, review_id: &str) -> String {
     format!("{site}|{journal}|{review_id}")
 }
 
@@ -132,6 +136,50 @@ impl History {
         before != (s.requested, s.confirmed)
     }
 
+    /// What a paper's Log tells of the reviews already seen: when each was
+    /// requested and answered. True if anything was learnt.
+    pub fn add_log(&mut self, site: &str, journal: &str, events: &[LogEvent]) -> bool {
+        let mut changed = false;
+        for e in events.iter().filter(|e| !e.review_id.is_empty()) {
+            let Some(s) = self.reviews.get_mut(&key(site, journal, &e.review_id)) else { continue };
+            let before = (s.requested, s.confirmed, s.answered);
+            match e.kind.as_str() {
+                "requested" => s.requested = Some(e.date),
+                "accepted" | "declined" if s.answered.is_none() => {
+                    s.answered = Some(e.date);
+                    s.answer = e.kind.clone();
+                    if e.kind == "accepted" && s.confirmed.is_none() {
+                        s.confirmed = Some(e.date);
+                    }
+                }
+                _ => {}
+            }
+            changed |= before != (s.requested, s.confirmed, s.answered);
+        }
+        changed
+    }
+
+    /// The track record of every reviewer seen on this site (PIN, name,
+    /// record without its list of requests), for the reviewers' table.
+    pub fn all_records(&self, site: &str) -> Vec<(String, String, Record)> {
+        let prefix = format!("{site}|");
+        let mut by_pin: BTreeMap<&str, Vec<&Seen>> = BTreeMap::new();
+        for (k, s) in &self.reviews {
+            if k.starts_with(&prefix) && !s.pin.is_empty() {
+                by_pin.entry(s.pin.as_str()).or_default().push(s);
+            }
+        }
+        by_pin
+            .into_iter()
+            .map(|(pin, seen)| {
+                let name = seen.iter().rev().find(|s| !s.name.is_empty()).map(|s| s.name.clone()).unwrap_or_default();
+                let mut r = Record::of(&seen);
+                r.items.clear();
+                (pin.to_string(), name, r)
+            })
+            .collect()
+    }
+
     /// Everything seen of the reviewer with this PIN on this site, in any journal.
     pub fn record(&self, site: &str, pin: &str) -> Record {
         let prefix = format!("{site}|");
@@ -164,6 +212,20 @@ pub struct Record {
     pub avg_reminders: Option<f64>,
     /// Deadlines extended (a later due date than the first one seen).
     pub extended: usize,
+    /// Requests whose answer date is known (from the paper's Log or the
+    /// dates seen), and the median days from request to answer.
+    pub answered: usize,
+    pub median_days_to_answer: Option<f64>,
+    /// Requests canceled without any answer from the reviewer.
+    pub unanswered: usize,
+    /// Of the received reviews whose due date was seen: the share on time,
+    /// and the median days after the due date (negative: early).
+    pub on_time_share: Option<f64>,
+    pub median_days_late: Option<f64>,
+    /// Timeliness, 0 to 1, and its grade A (best) to E; none when too little
+    /// was seen (see `Record::grade`).
+    pub score: Option<f64>,
+    pub grade: Option<String>,
     pub summary: String,
     pub items: Vec<Item>,
 }
@@ -186,6 +248,15 @@ fn mean(v: &[i64]) -> Option<f64> {
     (!v.is_empty()).then(|| v.iter().sum::<i64>() as f64 / v.len() as f64)
 }
 
+fn median(v: &mut [i64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let n = v.len();
+    Some(if n % 2 == 1 { v[n / 2] as f64 } else { (v[n / 2 - 1] + v[n / 2]) as f64 / 2.0 })
+}
+
 fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
@@ -194,6 +265,7 @@ impl Record {
     fn of(seen: &[&Seen]) -> Record {
         let mut r = Record { requests: seen.len(), ..Default::default() };
         let (mut late_days, mut to_review, mut reminders) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut all_late, mut to_answer) = (Vec::new(), Vec::new());
         let mut items: Vec<Item> = Vec::new();
         for s in seen {
             let mut days_late = None;
@@ -203,6 +275,7 @@ impl Record {
                 if let (Some(done), Some(due)) = (s.state_date, s.due) {
                     let d = (done - due).num_days();
                     r.timed += 1;
+                    all_late.push(d);
                     if d > 0 {
                         r.late += 1;
                         late_days.push(d);
@@ -216,11 +289,20 @@ impl Record {
                 r.declined += 1;
             } else if starts(&s.state, &["cancel"]) {
                 r.canceled += 1;
+                if s.answered.is_none() && s.confirmed.is_none() {
+                    r.unanswered += 1;
+                }
             } else {
                 r.open += 1;
             }
             if s.first_due.is_some() && s.due > s.first_due {
                 r.extended += 1;
+            }
+            // Answered: the Log's date, else the date it was seen confirmed or declined.
+            let declined_on = if starts(&s.state, &["declin"]) { s.state_date } else { None };
+            if let (Some(a), Some(q)) = (s.answered.or(s.confirmed).or(declined_on), s.requested) {
+                r.answered += 1;
+                to_answer.push((a - q).num_days().max(0));
             }
             items.push(Item {
                 journal: s.journal.clone(),
@@ -239,8 +321,48 @@ impl Record {
         r.avg_days_late = mean(&late_days);
         r.avg_days_to_review = mean(&to_review);
         r.avg_reminders = mean(&reminders);
+        r.median_days_to_answer = median(&mut to_answer);
+        r.median_days_late = median(&mut all_late);
+        r.on_time_share = (r.timed > 0).then(|| (r.timed - r.late) as f64 / r.timed as f64);
+        r.score = r.timeliness();
+        r.grade = r.score.map(|x| {
+            match x {
+                x if x >= 0.85 => "A",
+                x if x >= 0.7 => "B",
+                x if x >= 0.55 => "C",
+                x if x >= 0.4 => "D",
+                _ => "E",
+            }
+            .to_string()
+        });
         r.summary = r.summarize();
         r
+    }
+
+    /// Timeliness from 0 to 1: the weighted mean of what is known of
+    /// - on time: the share of reviews received by their due date (weight 4),
+    /// - answering: median days to answer, 2 days or less = 1, 14 or more = 0 (weight 2.5),
+    /// - reliability: the share of finished requests not left unanswered (weight 2),
+    /// - reminders: per received review, none = 1, 3 or more = 0 (weight 1.5).
+    /// None before two finished requests, or with neither of the first two known.
+    pub fn timeliness(&self) -> Option<f64> {
+        let finished = self.requests - self.open;
+        if finished < 2 || (self.on_time_share.is_none() && self.median_days_to_answer.is_none()) {
+            return None;
+        }
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        if let Some(x) = self.on_time_share {
+            parts.push((4.0, x));
+        }
+        if let Some(m) = self.median_days_to_answer {
+            parts.push((2.5, ((14.0 - m) / 12.0).clamp(0.0, 1.0)));
+        }
+        parts.push((2.0, 1.0 - self.unanswered as f64 / finished as f64));
+        if let Some(m) = self.avg_reminders {
+            parts.push((1.5, (1.0 - m / 3.0).clamp(0.0, 1.0)));
+        }
+        let w: f64 = parts.iter().map(|p| p.0).sum();
+        Some(parts.iter().map(|p| p.0 * p.1).sum::<f64>() / w)
     }
 
     fn summarize(&self) -> String {
@@ -268,6 +390,15 @@ impl Record {
         }
         if let Some(m) = self.avg_reminders.filter(|m| *m > 0.0) {
             parts.push(format!("{m:.1} reminders per review"));
+        }
+        if let Some(m) = self.median_days_to_answer {
+            parts.push(format!("answers in {m:.0} days"));
+        }
+        if self.unanswered > 0 {
+            parts.push(format!("{} unanswered", self.unanswered));
+        }
+        if let Some(g) = &self.grade {
+            parts.push(format!("timeliness {g}"));
         }
         parts.join(" · ")
     }
@@ -310,6 +441,32 @@ mod tests {
     }
 
     #[test]
+    fn answers_from_the_log() {
+        let mut h = History::default();
+        let seen = [
+            review("1", "7", "Received on October 1, 2026"),
+            review("2", "7", "Canceled on September 20, 2026"),
+            review("3", "7", "Received on November 2, 2026"),
+            review("4", "9", "Received on November 2, 2026"),
+        ];
+        h.observe("s", "J", &seen, day(11, 3));
+        let ev = |date: NaiveDate, kind: &str, id: &str| LogEvent { date, kind: kind.into(), review_id: id.into(), pin: "7".into(), text: String::new() };
+        let log = [ev(day(9, 1), "requested", "1"), ev(day(9, 4), "accepted", "1"), ev(day(9, 1), "requested", "2"), ev(day(10, 1), "requested", "3"), ev(day(10, 2), "accepted", "3"), ev(day(9, 1), "requested", "99")];
+        assert!(h.add_log("s", "J", &log));
+        assert!(!h.add_log("s", "J", &log), "nothing new the second time");
+        let r = h.record("s", "7");
+        assert_eq!((r.answered, r.unanswered, r.median_days_to_answer), (2, 1, Some(2.0)));
+        assert_eq!(h.reviews[&key("s", "J", "1")].confirmed, Some(day(9, 4)), "agreed = confirmed");
+        // No due date seen and no answer date: too little for a grade.
+        assert_eq!(h.record("s", "9").grade, None);
+        // Answering fast, one of three unanswered, no reminders: (2.5·1 + 2·(2/3) + 1.5·1) / 6 = 0.89, an A.
+        assert_eq!(r.grade.as_deref(), Some("A"));
+        let all = h.all_records("s");
+        assert_eq!(all.iter().map(|(pin, _, _)| pin.as_str()).collect::<Vec<_>>(), ["7", "9"]);
+        assert!(all.iter().all(|(_, _, r)| r.items.is_empty()));
+    }
+
+    #[test]
     fn arrivals_lateness_and_reminders() {
         let mut h = History::default();
         let first = [
@@ -331,7 +488,10 @@ mod tests {
         assert_eq!(r.avg_days_late, Some(4.0));
         assert_eq!(r.avg_days_to_review, Some(38.0));
         assert_eq!(r.avg_reminders, Some(2.0));
-        assert_eq!(r.summary, "2 requests · 1 received (1 of 1 late, 4 days on average) · 1 declined · 2.0 reminders per review");
+        // Answered in 2 days (declined); grade: on time 0 (weight 4), answer 1 (2.5),
+        // answered 1 (2), reminders 1/3 (1.5): 5 of 10, a D.
+        assert_eq!(r.median_days_to_answer, Some(2.0));
+        assert_eq!(r.summary, "2 requests · 1 received (1 of 1 late, 4 days on average) · 1 declined · 2.0 reminders per review · answers in 2 days · timeliness D");
         assert_eq!(h.record("s", "8").summary, "1 request · 1 received");
         assert_eq!(h.record("other site", "7").requests, 0);
         assert_eq!(h.records("s", &["7", "9"]).len(), 1);

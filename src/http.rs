@@ -22,6 +22,13 @@ static ARCHIVE_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Archive|O
 /// On the Reviewer's workspace: opening a review form or an invitation is only reading.
 static MY_REVIEW_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Review|Confirm)\d+$").unwrap());
 
+/// A conference's Reviewer workspace (a multipart form): opening a review form,
+/// a request, the files or the delegate page is only reading.
+static CONF_REVIEW_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^((ReviewPaper|Confirm|Delegate)\d+|Download\w+)$").unwrap());
+
+/// The delegate page: looking up and checking a PIN is only reading.
+static DELEGATE_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Lookup|CheckPIN)$").unwrap());
+
 /// The Files page is a multipart form (it also uploads files): only its downloads.
 static FILES_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Files|Download\w+)$").unwrap());
 
@@ -69,7 +76,9 @@ pub fn viewer_allows(form: &Form, cmd: Option<&str>) -> bool {
         // The Archive page is a multipart form: only opening it and its items.
         Some(c) => (VIEW_COMMANDS.is_match(c) && !form.multipart) || (form.action.ends_with("/archive.pl") && ARCHIVE_VIEW.is_match(c))
             || (form.action.ends_with("/files.pl") && FILES_VIEW.is_match(c))
-            || (form.action.ends_with("/reviewerspace.pl") && !form.multipart && MY_REVIEW_VIEW.is_match(c)),
+            || (form.action.ends_with("/reviewerspace.pl") && !form.multipart && MY_REVIEW_VIEW.is_match(c))
+            || (form.action.ends_with("/revspace.pl") && CONF_REVIEW_VIEW.is_match(c))
+            || (form.action.ends_with("/mngdelegate.pl") && !form.multipart && DELEGATE_VIEW.is_match(c)),
         // Plain submits are only the "Show all" checkboxes of the two workspaces.
         None => !form.multipart && (form.action.ends_with("/workspace.pl") || form.action.ends_with("/reviewerspace.pl")),
     }

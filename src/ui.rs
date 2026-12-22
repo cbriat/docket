@@ -105,6 +105,10 @@ struct App {
     cands: HashMap<String, (PaperInfo, Vec<Candidate>)>,
     /// Reviewers looked up by PIN in the PIN database (right-click → Reviewer details).
     people: HashMap<String, Candidate>,
+    /// The copy of the sites' lists kept on this computer (sitecache.rs).
+    cache: crate::sitecache::SiteCache,
+    /// Papers whose Reviewers list in `cands` comes from that copy: when it was read.
+    cands_stored: HashMap<String, String>,
     /// Archives already read (paper id → items), for the history window.
     archives: HashMap<String, Vec<ArchiveItem>>,
     /// Review Details dates already read, for the date placeholders.
@@ -308,6 +312,8 @@ impl App {
             last_check: None,
             cands: HashMap::new(),
             people: HashMap::new(),
+            cache: crate::sitecache::SiteCache::open(creds::load_config().keeps_site_copy().then(crate::sitecache::default_dir)),
+            cands_stored: HashMap::new(),
             archives: HashMap::new(),
             dates: HashMap::new(),
             assignments: Vec::new(),
@@ -485,7 +491,34 @@ impl App {
         self.reviews.extend(fresh);
         self.reviews_rev += 1;
         self.after_read();
+        self.store_listing();
         Ok(())
+    }
+
+    /// Where the open list is kept in the stored copy: site, journal, role, scope.
+    fn list_key(&self, include_all: bool, reviewer: bool) -> String {
+        let s = self.session.as_ref();
+        let role = s.and_then(|x| x.role.as_ref()).map(|r| r.label.as_str()).unwrap_or("");
+        let scope = if reviewer { self.scope.name() } else { "journal" };
+        format!("{}|{}|{include_all}|{scope}", self.fold_key(), role)
+    }
+
+    /// A paper of the open journal in the stored copy.
+    fn paper_key(&self, id: &str) -> String {
+        format!("{}|{id}", self.fold_key())
+    }
+
+    /// Keeps the list just read (once every site of "All sites" is in).
+    fn store_listing(&mut self) {
+        let Some((include_all, reviewer, _, _)) = self.loaded.clone() else { return };
+        if !self.cache.on() || !self.reading.is_empty() {
+            return;
+        }
+        let key = self.list_key(include_all, reviewer);
+        let v = self.listing(reviewer, &[]);
+        if let Err(e) = self.cache.put_list(&key, v) {
+            eprintln!("docket: the list could not be stored: {e:#}");
+        }
     }
 
     /// The login a reviewer row belongs to: this site's, or another site's.
@@ -933,6 +966,7 @@ impl App {
             "message_defaults": cfg.message_defaults, "table": cfg.table,
             "open_at_login": creds::open_at_login(), "can_open_at_login": cfg!(windows) || exe.to_string_lossy().contains(".app/Contents/MacOS/"),
             "folder": creds::config_dir(), "notes": self.notes_state(&Notes::load()),
+            "keep_site_copy": cfg.keeps_site_copy(), "site_copy_bytes": self.cache.size(),
         })
     }
 
@@ -1316,7 +1350,28 @@ impl App {
                 self.after_read();
                 let v = self.listing(reviewer, &warnings);
                 self.loaded = Some((include_all, reviewer, chrono::Local::now(), warnings));
+                self.store_listing();
                 Ok(v)
+            }
+            // The copy of this list kept on this computer, shown while it is read
+            // again (nothing is read from the site, nothing can be sent from it).
+            "stored_list" => {
+                let include_all = input.get("include_all").and_then(Value::as_bool).unwrap_or(false);
+                let reviewer = self.session.as_ref().context("not logged in")?.role.as_ref().is_some_and(|r| r.kind == RoleKind::Reviewer);
+                let was = self.scope;
+                if reviewer {
+                    self.scope = Scope::parse(&input);
+                }
+                let key = self.list_key(include_all, reviewer);
+                self.scope = was;
+                Ok(match self.cache.list(&key) {
+                    Some(l) => json!({"stored": true, "at": crate::sitecache::shown(&l.at), "listing": l.listing}),
+                    None => json!({"stored": false}),
+                })
+            }
+            "site_copy_forget" => {
+                self.cache.forget()?;
+                Ok(self.settings())
             }
             "plan" => {
                 if self.session.as_ref().is_some_and(Session::viewer) {
@@ -1351,7 +1406,15 @@ impl App {
                 self.drain();
                 let reviewer = self.session.as_ref().and_then(|s| s.role.as_ref()).is_some_and(|r| r.kind == RoleKind::Reviewer);
                 let warnings = self.loaded.as_ref().map(|l| l.3.clone()).unwrap_or_default();
-                Ok(self.listing(reviewer, &warnings))
+                let v = self.listing(reviewer, &warnings);
+                if v["pending"] == json!(false) && self.cache.on() {
+                    let key = self.list_key(self.loaded.as_ref().is_some_and(|l| l.0), reviewer);
+                    let stored = self.cache.list(&key).map(|l| l.listing["assignments"].clone());
+                    if stored.as_ref() != Some(&v["assignments"]) {
+                        self.store_listing();
+                    }
+                }
+                Ok(v)
             }
             "snapshot" => {
                 // What the main window shows, for the other windows (nothing is read from the site).
@@ -1423,9 +1486,35 @@ impl App {
                 let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
                 let accept = input.get("accept").and_then(Value::as_bool).context("accept or decline?")?;
                 let note = s("note");
+                // Conferences: the confidentiality agreement, ticked in Docket's window.
+                let agreed = input.get("agreed").and_then(Value::as_bool).unwrap_or(false);
                 let session = self.session_for(&a.site)?;
-                in_reviewer_journal(session, &a.journal, |x| x.answer_invitation(&a.review_id, accept, &note))?;
+                in_reviewer_journal(session, &a.journal, |x| x.answer_invitation(&a.review_id, accept, &note, agreed))?;
                 Ok(json!({"ok": true}))
+            }
+            // Conferences: a review's delegate page; looking up and checking only read.
+            "delegate" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let (action, name, pin) = (s("action"), s("name"), s("pin"));
+                let session = self.session_for(&a.site)?;
+                let d = in_reviewer_journal(session, &a.journal, |x| match action.as_str() {
+                    "lookup" => x.delegate_lookup(&a.review_id, &name),
+                    "check" => x.delegate_check(&a.review_id, &pin),
+                    _ => x.delegate_page(&a.review_id),
+                })?;
+                Ok(json!({"delegate": d}))
+            }
+            // Saving a delegate (nothing is sent to them) or removing one.
+            "delegate_change" => {
+                let a = find_assignment(&self.assignments, &s("review_id"), &s("journal"), &s("site"))?;
+                let (action, pin) = (s("action"), s("pin"));
+                let session = self.session_for(&a.site)?;
+                let d = in_reviewer_journal(session, &a.journal, |x| match action.as_str() {
+                    "save" => x.delegate_save(&a.review_id, &pin),
+                    "delete" => x.delegate_delete(&a.review_id),
+                    _ => bail!("unknown delegate action '{action}'"),
+                })?;
+                Ok(json!({"delegate": d}))
             }
             // Reviewer: the review form, and saving or submitting it.
             "review_form" => {
@@ -1589,18 +1678,35 @@ impl App {
                 if let Some((info, _)) = self.cands.get(&paper.id).filter(|(i, _)| !i.abstract_text.is_empty()) {
                     return Ok(json!({"abstract": info.abstract_text, "keywords": info.keywords}));
                 }
+                let key = self.paper_key(&paper.id);
+                if let Some(a) = self.cache.abstract_of(&key) {
+                    return Ok(json!({"abstract": a.text, "keywords": a.keywords}));
+                }
                 let session = self.session.as_mut().context("not logged in")?;
                 let (abstract_text, keywords) = session.with_relogin(|x| x.load_abstract(&paper))?;
+                let _ = self.cache.put_abstract(&key, &abstract_text, &keywords);
                 Ok(json!({"abstract": abstract_text, "keywords": keywords}))
             }
             "candidates" => {
                 let paper = self.paper(&s("paper_id"))?;
                 let refresh = input.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                let key = self.paper_key(&paper.id);
+                if !refresh && !self.cands.contains_key(&paper.id) {
+                    if let Some(r) = self.cache.reviewers(&key) {
+                        self.cands.insert(paper.id.clone(), (r.info.clone(), r.all.clone()));
+                        self.cands_stored.insert(paper.id.clone(), crate::sitecache::shown(&r.at));
+                    }
+                }
                 if refresh || !self.cands.contains_key(&paper.id) {
                     let session = self.session.as_mut().context("not logged in")?;
                     let loaded = session.with_relogin(|x| x.load_candidates(&paper))?;
+                    if let Err(e) = self.cache.put_reviewers(&key, &loaded.0, &loaded.1) {
+                        eprintln!("docket: the Reviewers list could not be stored: {e:#}");
+                    }
                     self.cands.insert(paper.id.clone(), loaded);
+                    self.cands_stored.remove(&paper.id);
                 }
+                let stored_at = self.cands_stored.get(&paper.id).cloned();
                 let (info, all) = &self.cands[&paper.id];
                 let q = s("q").to_lowercase();
                 let words: Vec<&str> = q.split_whitespace().collect();
@@ -1622,7 +1728,7 @@ impl App {
                 let pins: Vec<&str> = shown.iter().map(|c| c.pin.as_str()).collect();
                 let track: HashMap<String, String> = crate::history::History::load().records(&site, &pins).into_iter().map(|(k, r)| (k, r.summary)).collect();
                 Ok(json!({"paper": info, "candidates": shown, "total": all.len(), "matching": matching,
-                          "in_list": all.iter().filter(|c| c.in_list).count(), "track": track}))
+                          "in_list": all.iter().filter(|c| c.in_list).count(), "track": track, "stored_at": stored_at}))
             }
             // One reviewer's entry: from a Reviewers list already read for a
             // paper, else from a PIN search of the PIN database.
@@ -1631,7 +1737,10 @@ impl App {
                 if pin.is_empty() || !pin.chars().all(|c| c.is_ascii_digit()) {
                     bail!("no PIN given");
                 }
-                let known = self.people.get(&pin).or_else(|| self.cands.values().flat_map(|(_, all)| all).find(|c| c.pin == pin)).cloned();
+                let site = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
+                let stored_key = format!("{site}|{pin}");
+                let known = self.people.get(&pin).or_else(|| self.cands.values().flat_map(|(_, all)| all).find(|c| c.pin == pin))
+                    .or_else(|| self.cache.person(&stored_key)).cloned();
                 let person = match known {
                     Some(c) => c,
                     None => {
@@ -1639,10 +1748,10 @@ impl App {
                         let (found, _) = session.with_relogin(|x| x.search_pins("PIN", &pin, 1))?;
                         let c = found.into_iter().find(|c| c.pin == pin).with_context(|| format!("PIN {pin} was not found in the PIN database"))?;
                         self.people.insert(pin.clone(), c.clone());
+                        let _ = self.cache.put_person(&stored_key, &c);
                         c
                     }
                 };
-                let site = self.session.as_ref().map(|s| s.site().to_string()).unwrap_or_default();
                 let track = crate::history::History::load().record(&site, &pin);
                 Ok(json!({"person": person, "track": track}))
             }
@@ -1848,6 +1957,15 @@ impl App {
                 if let Some(v) = get("table") {
                     cfg.table = serde_json::from_value(v)?;
                 }
+                if let Some(v) = get("keep_site_copy") {
+                    let on: bool = serde_json::from_value(v)?;
+                    if on != self.cache.on() {
+                        // Turned off: what was stored is deleted.
+                        self.cache.forget()?;
+                        self.cache = crate::sitecache::SiteCache::open(on.then(crate::sitecache::default_dir));
+                    }
+                    cfg.keep_site_copy = Some(on);
+                }
                 if let Some(v) = get("open_at_login") {
                     let on: bool = serde_json::from_value(v)?;
                     creds::set_open_at_login(on, &std::env::current_exe()?)?;
@@ -1907,6 +2025,61 @@ impl App {
                 let mut v = self.notes_state(&Notes::load());
                 v["report"] = json!(report);
                 Ok(v)
+            }
+            "timeline" => {
+                // What the timeline window needs beyond the papers and reviews
+                // already loaded: the Logs read before, the papers whose Log is
+                // to be read, the dates remembered of each review and every
+                // reviewer's track record on this site.
+                let session = self.session.as_ref().context("not logged in")?;
+                if session.role.as_ref().is_none_or(|r| r.kind != RoleKind::Editor) {
+                    bail!("open the Associate Editor role of a journal first");
+                }
+                let site = session.site().to_string();
+                let journal = session.journal.as_ref().map(|j| j.code.clone()).unwrap_or_default();
+                let today = chrono::Local::now().date_naive();
+                let logs = crate::timeline::Logs::load();
+                let mut events = serde_json::Map::new();
+                let mut to_read = Vec::new();
+                for p in &self.papers {
+                    if let Some(l) = logs.get(&site, &journal, &p.id) {
+                        events.insert(p.id.clone(), json!(l.events));
+                    }
+                    let open = !p.next_due.is_empty() || self.reviews.iter().any(|r| r.paper_id == p.id && r.is_open());
+                    if logs.needs_reading(&site, &journal, p, open, today) {
+                        to_read.push(p.id.clone());
+                    }
+                }
+                let h = crate::history::History::load();
+                let mut seen = serde_json::Map::new();
+                for r in &self.reviews {
+                    if let Some(s) = h.reviews.get(&crate::history::key(&site, &journal, &r.review_id)) {
+                        seen.insert(r.review_id.clone(), json!({"requested": s.requested, "confirmed": s.confirmed, "answered": s.answered, "answer": s.answer,
+                                                                 "first_due": s.first_due, "due": s.due}));
+                    }
+                }
+                let reviewers: Vec<Value> = h.all_records(&site).into_iter().map(|(pin, name, r)| json!({"pin": pin, "name": name, "record": r})).collect();
+                Ok(json!({"logs": events, "to_read": to_read, "seen": seen, "reviewers": reviewers, "today": today}))
+            }
+            "timeline_log" => {
+                // One paper's Log, read from PaperPlaza and kept.
+                let id = s("paper_id");
+                let p = self.papers.iter().find(|p| p.id == id).cloned().with_context(|| format!("unknown paper {id}; reload the list"))?;
+                let session = self.session.as_mut().context("not logged in")?;
+                if session.role.as_ref().is_none_or(|r| r.kind != RoleKind::Editor) {
+                    bail!("open the Associate Editor role of a journal first");
+                }
+                let (site, journal) = (session.site().to_string(), session.journal.as_ref().map(|j| j.code.clone()).unwrap_or_default());
+                let events = session.with_relogin(|x| x.load_log_events(&p))?;
+                let today = chrono::Local::now().date_naive();
+                let mut logs = crate::timeline::Logs::load();
+                logs.put(&site, &journal, &p, events.clone(), today);
+                logs.save()?;
+                let mut h = crate::history::History::load();
+                if h.add_log(&site, &journal, &events) {
+                    h.save()?;
+                }
+                Ok(json!({"events": events}))
             }
             "site_offer" => {
                 // What PaperPlaza's own page offers for one kind of note, in the open journal.
@@ -2239,7 +2412,7 @@ impl App {
                            "saved_journal": place.journal, "saved_role": place.role_label, "saved_viewer": cfg.viewer,
                            "auto_login": cfg.auto_login, "prefs": prefs}),
             Some(s) => json!({
-                "logged_in": true, "site": site, "sites": sites, "login_id": s.login_id(), "has_saved_password": has_saved_password, "viewer": s.viewer(),
+                "logged_in": true, "site": site, "sites": sites, "login_id": s.login_id(), "has_saved_password": has_saved_password, "viewer": s.viewer(), "keep_site_copy": self.cache.on(),
                 "journals": s.menu(), "journal": s.journal, "roles": s.roles, "role": s.role,
                 "saved_journal": place.journal, "saved_role": place.role_label, "prefs": prefs,
             }),
@@ -2523,6 +2696,59 @@ mod tests {
     use super::*;
 
     /// Same API calls the page makes, against the replay server (see replay_test.rs).
+    #[test]
+    fn stored_site_copy() {
+        let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+        let _guard = creds::folder_lock();
+        let (base, _) = crate::replay_test::serve(dir);
+        let cfg = std::env::temp_dir().join(format!("docket-test-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("DOCKET_PORTAL", format!("{base}/conferences/scripts/"));
+            std::env::set_var("DOCKET_CONFIG_DIR", &cfg);
+        }
+        let _ = std::fs::remove_dir_all(cfg.join("site-cache"));
+        let mut app = App::new(None, "t".into(), 0);
+        app.api("login", json!({"login_id": "someone@example.org", "password": "x"})).unwrap();
+        let st = app.api("journal", json!({"code": "tac"})).unwrap();
+        let editor = st["roles"].as_array().unwrap().iter().find(|r| r["kind"] == "editor").unwrap()["command"].as_str().unwrap().to_string();
+        app.api("role", json!({"command": editor})).unwrap();
+        assert_eq!(app.api("stored_list", json!({"include_all": false})).unwrap()["stored"], false);
+
+        let read = app.api("load", json!({"include_all": false})).unwrap();
+        let n = read["papers"].as_array().unwrap().len();
+        assert!(n > 0);
+        let st = app.api("stored_list", json!({"include_all": false})).unwrap();
+        assert_eq!(st["stored"], true);
+        assert_eq!(st["listing"]["papers"].as_array().unwrap().len(), n);
+        assert_eq!(st["listing"]["reviews"], read["reviews"]);
+        assert_eq!(st["listing"]["warnings"], json!([]));
+        assert_eq!(app.api("stored_list", json!({"include_all": true})).unwrap()["stored"], false, "each scope its own list");
+        assert!(app.settings()["site_copy_bytes"].as_u64().unwrap() > 0);
+
+        // A new start finds it.
+        let mut again = App::new(None, "t".into(), 0);
+        again.api("login", json!({"login_id": "someone@example.org", "password": "x"})).unwrap();
+        again.api("journal", json!({"code": "tac"})).unwrap();
+        again.api("role", json!({"command": editor})).unwrap();
+        assert_eq!(again.api("stored_list", json!({"include_all": false})).unwrap()["stored"], true);
+
+        app.api("site_copy_forget", json!({})).unwrap();
+        assert_eq!(app.api("stored_list", json!({"include_all": false})).unwrap()["stored"], false);
+        assert!(!cfg.join("site-cache").exists());
+
+        // Turned off: nothing is kept, and what was kept is deleted.
+        app.api("load", json!({"include_all": false})).unwrap();
+        assert!(cfg.join("site-cache").exists());
+        let s = app.api("settings_save", json!({"keep_site_copy": false})).unwrap();
+        assert_eq!(s["keep_site_copy"], false);
+        assert!(!cfg.join("site-cache").exists());
+        app.api("load", json!({"include_all": false})).unwrap();
+        assert!(!cfg.join("site-cache").exists());
+        assert_eq!(app.api("stored_list", json!({"include_all": false})).unwrap()["stored"], false);
+        app.api("settings_save", json!({"keep_site_copy": true})).unwrap();
+        assert!(app.cache.on());
+    }
+
     #[test]
     #[ignore]
     fn ui_replay() {

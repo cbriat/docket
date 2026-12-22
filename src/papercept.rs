@@ -5,7 +5,7 @@
 use crate::http::{Download, Fetched, Http};
 use crate::model::*;
 use crate::page::{Page, cells, commands_in, element_text, find_table, norm, sel, visible_text};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::NaiveDate;
 use regex::Regex;
@@ -37,6 +37,12 @@ static NAME_PIN_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(.*?)
 static DATE_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Z][a-z]+ \d{1,2}, \d{4}").unwrap());
 static LOG_CONFIRM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Review confirmation request for review (\d+) sent to ").unwrap());
 static LOG_MESSAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^Sent message with subject '(.*)' to reviewer .* of Review (\d+) at ").unwrap());
+static LOG_REQUEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^Review request (\d+) sent to .*\((\d+)\) at ").unwrap());
+static LOG_ANSWER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d+)\) (accepted|declined) to review the submission").unwrap());
+static LOG_REMINDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Review reminder for review (\d+) sent to ").unwrap());
+static LOG_RECEIVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Review (\d+) submitted by .*\((\d+)\)").unwrap());
+static LOG_CANCELED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^Review item (\d+) canceled").unwrap());
+static LOG_ASSIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(Submission assigned|Assigned \d+ new handler)").unwrap());
 static ID_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(ID ([^)]+)\)").unwrap());
 
 /// The start of a site. Debug builds can be pointed at a local test server
@@ -620,8 +626,17 @@ impl Session {
 
     /// The review form of a review you agreed to write ("Review the submission").
     pub fn review_form(&mut self, review_id: &str) -> Result<ReviewForm> {
+        if self.in_conference() {
+            self.open_my_review_page(&format!("ReviewPaper{review_id}"), review_id, "/reviewform.pl", "Review_ID")?;
+            return parse_conf_review_form(self.current()?).ok_or_else(|| anyhow!("the review form of review {review_id} could not be read"));
+        }
         self.open_my_review_page(&format!("Review{review_id}"), review_id, "/reviewform.pl", "ReviewID")?;
         parse_review_form(self.current()?).ok_or_else(|| anyhow!("the review form of review {review_id} could not be read"))
+    }
+
+    /// A conference row of the open workspace (after `find_in_reviewer_workspace`).
+    fn conf_row(&self, review_id: &str) -> Result<Assignment> {
+        parse_conference_assignments(self.current()?, "", "").into_iter().find(|a| a.review_id == review_id).ok_or_else(|| anyhow!("review {review_id} is not in the conference workspace"))
     }
 
     /// Fill the review form with `values` (field name → value; a ticked box
@@ -664,8 +679,16 @@ impl Session {
         if parsed.copy_box.is_some() {
             form.set_checked("CopyToReviewer", copy_me);
         }
-        let list = form.field_list();
-        form.set_checkbox_value("FieldList", &list);
+        let conference = self.in_conference();
+        if form.get("FieldList").is_some() {
+            let list = form.field_list();
+            form.set_checkbox_value("FieldList", &list);
+        }
+        // What the conference form's script puts there when the page opens: the time.
+        if form.get("Javascript_Now").is_some() {
+            let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+            form.set_checkbox_value("Javascript_Now", &format!("{now:.3}"));
+        }
         let next = if submit {
             if !parsed.can_submit {
                 bail!("the review form offers no Submit");
@@ -673,7 +696,11 @@ impl Session {
             if let Some(f) = filled.iter().find(|f| f.required.is_some() && f.value.trim().is_empty()) {
                 bail!("{}", f.required.clone().unwrap_or_default());
             }
-            self.http.submit(page, &form, Some("Submit"))?
+            if conference {
+                self.http.submit_clicking(page, &form, "Submit")?
+            } else {
+                self.http.submit(page, &form, Some("Submit"))?
+            }
         } else {
             if !parsed.can_save {
                 bail!("the review form offers no Save");
@@ -683,6 +710,11 @@ impl Session {
         if next.is_login_form() {
             self.page = None;
             return Err(SessionExpired.into());
+        }
+        // Submitted, a conference answers with the workspace; the form again means it was not taken.
+        if conference && submit && next.form().is_some_and(|f| f.action.ends_with("/reviewform.pl")) {
+            self.page = Some(next);
+            bail!("PaperPlaza showed the review form again instead of taking the review: open it on PaperPlaza to see what it asks for");
         }
         self.page = Some(next);
         if submit {
@@ -713,12 +745,33 @@ impl Session {
 
     /// A review invitation ("Accept or decline").
     pub fn invitation(&mut self, review_id: &str) -> Result<Invitation> {
+        if self.in_conference() {
+            // The page lists every request not yet answered: this one by its submission number.
+            self.find_in_reviewer_workspace(&format!("Confirm{review_id}"))?;
+            let row = self.conf_row(review_id)?;
+            self.open_my_review_page(&format!("Confirm{review_id}"), review_id, "/confirm.pl", "Review_ID")?;
+            let mut inv = parse_conf_invitation(self.current()?, &row.number).ok_or_else(|| anyhow!("the request for submission {} is not on the page that opened", row.number))?;
+            inv.review_id = review_id.to_string();
+            inv.manuscript_cmd = row.details_cmd;
+            return Ok(inv);
+        }
         self.open_my_review_page(&format!("Confirm{review_id}"), review_id, "/confirmreview.pl", "Review_ID")?;
         Ok(parse_invitation(self.current()?))
     }
 
     /// The manuscript offered on an invitation page.
     pub fn invitation_manuscript(&mut self, review_id: &str) -> Result<Download> {
+        if self.in_conference() {
+            // Through the row's file list (the invitation page's own link is temporary).
+            self.find_in_reviewer_workspace(&format!("Confirm{review_id}"))?;
+            let row = self.conf_row(review_id)?;
+            if row.details_cmd.is_empty() {
+                bail!("the conference workspace offers no files for this request");
+            }
+            let files = self.submission_files(&row.details_cmd)?;
+            let f = files.iter().find(|f| f.command.contains("_MS_")).or(files.first()).context("the submission's file list is empty")?;
+            return self.fetch_file(&f.command.clone());
+        }
         let inv = self.invitation(review_id)?;
         if inv.manuscript_cmd.is_empty() {
             bail!("the invitation page lists no manuscript");
@@ -728,17 +781,27 @@ impl Session {
 
     /// Accept or decline a review invitation, with an optional cover note;
     /// checked afterwards on the workspace.
-    pub fn answer_invitation(&mut self, review_id: &str, accept: bool, note: &str) -> Result<()> {
-        self.invitation(review_id)?;
+    pub fn answer_invitation(&mut self, review_id: &str, accept: bool, note: &str, agreed: bool) -> Result<()> {
+        let inv = self.invitation(review_id)?;
+        let conference = self.in_conference();
+        if conference && accept && !inv.agreement.is_empty() && !agreed {
+            bail!("to accept, tick the confidentiality agreement");
+        }
+        // Conferences: one choice and one note per request listed, named by submission number
+        // (the others stay on "I will decide later").
+        let suffix = if conference { inv.number.clone() } else { String::new() };
         let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
         let mut form = page.form().context("the invitation page has no form")?.clone();
-        if !form.choose("Decision", if accept { "Accept" } else { "Decline" }) {
+        if !form.choose(&format!("Decision{suffix}"), if accept { "Accept" } else { "Decline" }) {
             bail!("the invitation page offers no Accept and Decline");
         }
-        if !note.trim().is_empty() && !form.set("Cover_note", note) {
+        if !note.trim().is_empty() && !form.set(&format!("Cover_note{suffix}"), note) {
             bail!("the invitation page has no cover note");
         }
-        let next = self.http.submit(page, &form, Some("Submit"))?;
+        if conference && accept && !inv.agreement.is_empty() && !form.set_checked("Checkbox1", true) {
+            bail!("the confidentiality agreement could not be ticked");
+        }
+        let next = if conference { self.http.submit_clicking(page, &form, "Submit")? } else { self.http.submit(page, &form, Some("Submit"))? };
         if next.is_login_form() {
             self.page = None;
             return Err(SessionExpired.into());
@@ -751,6 +814,96 @@ impl Session {
             bail!("PaperPlaza shows review {review_id} as '{}' after answering: check it on PaperPlaza", if state.is_empty() { "not listed" } else { &state });
         }
         Ok(())
+    }
+
+    /// A conference review's delegate page (`Delegate<id>` on the workspace).
+    fn open_delegate(&mut self, review_id: &str) -> Result<()> {
+        if !self.in_conference() {
+            bail!("only conferences offer delegate reviewers");
+        }
+        if self.page.as_ref().is_some_and(|p| p.form().is_some_and(|f| f.action.ends_with("/mngdelegate.pl")) && p.hidden("ReviewID").as_deref() == Some(review_id)) {
+            return Ok(());
+        }
+        self.open_my_review_page(&format!("Delegate{review_id}"), review_id, "/mngdelegate.pl", "ReviewID")
+    }
+
+    /// The delegate page of a review: who is delegated, and what can be done.
+    pub fn delegate_page(&mut self, review_id: &str) -> Result<DelegatePage> {
+        self.open_delegate(review_id)?;
+        parse_delegate_page(self.current()?).ok_or_else(|| anyhow!("the delegate page could not be read"))
+    }
+
+    /// A command of the delegate page, with some of its boxes filled.
+    fn delegate_cmd(&mut self, review_id: &str, set: &[(&str, &str)], cmd: &str) -> Result<DelegatePage> {
+        self.open_delegate(review_id)?;
+        let page = self.page.as_ref().ok_or_else(|| anyhow!("not logged in"))?;
+        if !page.has_command(cmd) {
+            bail!("the delegate page does not offer this now: open it again");
+        }
+        let mut form = page.form().context("the delegate page has no form")?.clone();
+        for (k, v) in set {
+            if !form.set(k, v) {
+                bail!("the delegate page has no box '{k}'");
+            }
+        }
+        let next = self.http.submit(page, &form, Some(cmd))?;
+        if next.is_login_form() {
+            self.page = None;
+            return Err(SessionExpired.into());
+        }
+        let parsed = parse_delegate_page(&next);
+        let (title, says) = (next.title.clone(), page_says(&next));
+        self.page = Some(next);
+        parsed.filter(|d| d.review_id == review_id).ok_or_else(|| anyhow!("opened '{title}' instead of the delegate page{says}"))
+    }
+
+    /// People whose surname contains `name` (the page's *Look up*).
+    pub fn delegate_lookup(&mut self, review_id: &str, name: &str) -> Result<DelegatePage> {
+        if name.trim().chars().count() < 2 {
+            bail!("type at least two letters of the surname");
+        }
+        self.delegate_cmd(review_id, &[("LookupName", name.trim())], "Lookup")
+    }
+
+    /// Whom a PIN belongs to (the page's *Check*).
+    pub fn delegate_check(&mut self, review_id: &str, pin: &str) -> Result<DelegatePage> {
+        let pin = pin.trim();
+        if pin.is_empty() || !pin.chars().all(|c| c.is_ascii_digit()) {
+            bail!("a PIN is a number");
+        }
+        self.delegate_cmd(review_id, &[("dPIN", pin)], "CheckPIN")
+    }
+
+    /// Save `pin` as the review's delegate (nothing is sent to them: the
+    /// invitation is sent from the page afterwards). Checked first, and
+    /// checked afterwards on the page.
+    pub fn delegate_save(&mut self, review_id: &str, pin: &str) -> Result<DelegatePage> {
+        let pin = pin.trim().to_string();
+        let checked = self.delegate_check(review_id, &pin)?;
+        if checked.checked.is_empty() {
+            bail!("PaperCept names no one for PIN {pin}");
+        }
+        if !checked.pin.is_empty() {
+            bail!("a delegate is already saved on this review: remove it first");
+        }
+        let d = self.delegate_cmd(review_id, &[("dPIN", &pin)], "SaveDelegatePIN")?;
+        if d.pin != pin {
+            bail!("PaperCept does not show PIN {pin} as the delegate after saving{}", if d.message.is_empty() { String::new() } else { format!(" (it says: {})", d.message) });
+        }
+        Ok(d)
+    }
+
+    /// Remove the review's delegate (the page's *Delete*), checked afterwards.
+    pub fn delegate_delete(&mut self, review_id: &str) -> Result<DelegatePage> {
+        let now = self.delegate_page(review_id)?;
+        if !now.can_delete {
+            bail!("no delegate is saved on this review");
+        }
+        let d = self.delegate_cmd(review_id, &[], "DeleteDelegate")?;
+        if !d.pin.is_empty() {
+            bail!("PaperCept still shows PIN {} as the delegate", d.pin);
+        }
+        Ok(d)
     }
 
     /// Whether the open "journal" is a conference (see `conf_journal`).
@@ -767,7 +920,8 @@ impl Session {
     /// workspace, entered from the site's Access page). Read only: the rows
     /// carry no actions yet. The workspace has no "Show all items": past and
     /// canceled reviews are left out here unless `include_all`.
-    pub fn load_conference(&mut self, c: &Conference, include_all: bool) -> Result<Vec<Assignment>> {
+    /// A conference's Reviewer workspace (revspace.pl), entered from the Access page.
+    fn open_conference(&mut self, c: &Conference) -> Result<Page> {
         let access = self.access.clone().ok_or_else(|| anyhow!("not logged in"))?;
         if !access.has_command(&c.command) {
             bail!("the Access page offers no workspace for {}", c.name);
@@ -779,8 +933,13 @@ impl Session {
             return Err(SessionExpired.into());
         }
         if !next.form().is_some_and(|f| f.action.ends_with("/revspace.pl")) {
-            bail!("“Enter” for {} opened '{}' instead of a reviewer workspace", c.name, next.title);
+            bail!("“Enter” for {} opened '{}' instead of a reviewer workspace{}", c.name, next.title, page_says(&next));
         }
+        Ok(next)
+    }
+
+    pub fn load_conference(&mut self, c: &Conference, include_all: bool) -> Result<Vec<Assignment>> {
+        let next = self.open_conference(c)?;
         let mut out = parse_conference_assignments(&next, &conf_code(c), &c.name);
         if !include_all {
             out.retain(|a| state_is_open(&a.state));
@@ -858,6 +1017,17 @@ impl Session {
             bail!("opened '{}' instead of the log of {}", p.title, paper.id);
         }
         Ok(parse_log(p))
+    }
+
+    /// Every dated event of the paper's Log page (for its timeline).
+    pub fn load_log_events(&mut self, paper: &Paper) -> Result<Vec<LogEvent>> {
+        self.goto_reviews(&paper.id, &paper.reviews_cmd)?;
+        self.cmd("Log")?;
+        let p = self.current()?;
+        if !p.form().is_some_and(|f| f.action.ends_with("/log.pl")) || !p.hidden("Submission_ID").is_some_and(|s| same_id(&s, &paper.id)) {
+            bail!("opened '{}' instead of the log of {}", p.title, paper.id);
+        }
+        Ok(parse_log_events(p))
     }
 
     /// The paper's Publication Decision page (Submissions menu → Decision).
@@ -1458,6 +1628,9 @@ impl Session {
     /// The reviews of a paper you reviewed, as "Inspect the reviews" shows
     /// them in the Reviewer's workspace.
     pub fn inspect_reviews(&mut self, review_id: &str) -> Result<Inspection> {
+        if self.in_conference() {
+            bail!("Docket does not show the other reviews of conference reviews: on PaperPlaza, Review shows them once the decision is sent");
+        }
         let cmd = format!("Inspect{review_id}");
         self.find_in_reviewer_workspace(&cmd)?;
         self.cmd(&cmd)?;
@@ -1479,7 +1652,14 @@ impl Session {
             bail!("'{}' is not a reviewer workspace", r.label);
         }
         if self.in_conference() {
-            bail!("Docket does not act on conference reviews yet: do this on PaperPlaza");
+            let code = j.code.clone();
+            let c = self.conferences.iter().find(|c| conf_code(c) == code).cloned().ok_or_else(|| anyhow!("{} is not on your Access page", j.name))?;
+            let next = self.open_conference(&c)?;
+            self.page = Some(next);
+            if self.current()?.has_command(cmd) {
+                return Ok(());
+            }
+            bail!("the {} workspace does not offer this (any more): reload the list", c.name);
         }
         self.enter_journal(&j.code)?;
         self.enter_role(&r.command)?;
@@ -2033,6 +2213,220 @@ pub fn parse_review_form(page: &Page) -> Option<ReviewForm> {
 
 static INVITE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Submission number (\S+?),?\s+Version (\d+)").unwrap());
 
+static DELEGATE_ENTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"javascript:enter\('(\d+)'").unwrap());
+static DELEGATE_DONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"The delegate[^.]{0,60}?successfully \w+").unwrap());
+
+/// A conference's "Manage Review Delegate Assignment" page (mngdelegate.pl).
+pub fn parse_delegate_page(page: &Page) -> Option<DelegatePage> {
+    page.form().filter(|f| f.action.ends_with("/mngdelegate.pl"))?;
+    let doc = page.doc();
+    let mut d = DelegatePage { review_id: page.hidden("ReviewID")?, ..Default::default() };
+    if let Some(t) = find_table(&doc, &["Submission number", "Title"]) {
+        if let Some(row) = t.rows.first() {
+            let cs = cells(row);
+            let at = |i: Option<usize>| i.and_then(|i| cs.get(i)).map(|c| element_text(c)).unwrap_or_default();
+            d.number = at(t.col("Submission number"));
+            d.title = at(t.col("Title"));
+        }
+    }
+    let tidy = |s: &str, drop: &[&str]| {
+        let mut s = s.replace('\u{a0}', " ");
+        for x in drop {
+            s = s.replace(x, "");
+        }
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    for tr in doc.select(&sel("tr")) {
+        let cs = cells(&tr);
+        if cs.len() < 2 {
+            continue;
+        }
+        match element_text(&cs[0]).as_str() {
+            "Delegate reviewer's PIN" => {
+                if let Some(input) = cs[1].select(&sel("input[name=dPIN]")).next() {
+                    d.checked_pin = input.value().attr("value").unwrap_or("").to_string();
+                    d.checked = tidy(&element_text(&cs[1]), &["Click on Check to check the PIN", "No PIN"]);
+                } else {
+                    let text = tidy(&element_text(&cs[1]), &[]);
+                    let text = text.strip_suffix("Delete").unwrap_or(&text).trim().to_string();
+                    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    d.who = text[digits.len()..].trim().to_string();
+                    d.pin = digits;
+                }
+            }
+            "Delegated review history" => d.history = tidy(&element_text(&cs[1]), &[]),
+            _ => {}
+        }
+    }
+    d.message = DELEGATE_DONE.find_iter(&page.text().replace('\u{a0}', " ")).map(|m| format!("{}.", m.as_str())).collect::<Vec<_>>().join(" ");
+    for a in doc.select(&sel("#output a[href]")) {
+        let Some(c) = DELEGATE_ENTER.captures(a.value().attr("href").unwrap_or("")) else { continue };
+        let Some(tr) = a.ancestors().filter_map(ElementRef::wrap).find(|e| e.value().name() == "tr") else { continue };
+        let cs: Vec<String> = cells(&tr).iter().map(|c| tidy(&element_text(c), &[])).collect();
+        let at = |i: usize| cs.get(i).cloned().unwrap_or_default();
+        d.results.push(DelegateCandidate { pin: c[1].to_string(), name: format!("{} {}", at(2), at(1)).trim().to_string(), about: at(3) });
+    }
+    d.can_save = page.has_command("SaveDelegatePIN");
+    d.can_delete = page.has_command("DeleteDelegate");
+    d.can_invite = page.form().is_some_and(|f| f.get("SendInvitation").is_some());
+    Some(d)
+}
+
+/// A conference's "Confirm or Decline a Review Request" page (confirm.pl): the
+/// request for submission `number`, among those not yet answered.
+pub fn parse_conf_invitation(page: &Page, number: &str) -> Option<Invitation> {
+    let form = page.form().filter(|f| f.action.ends_with("/confirm.pl"))?;
+    form.get(&format!("Decision{number}"))?;
+    let doc = page.doc();
+    let mut out = Invitation { review_id: page.hidden("Review_ID").unwrap_or_default(), ..Default::default() };
+    let mut current = String::new();
+    for tr in doc.select(&sel("tr")) {
+        let cs = cells(&tr);
+        if cs.len() != 2 || cs[0].id() == cs[1].id() {
+            continue;
+        }
+        let label = element_text(&cs[0]);
+        let v = || element_text(&cs[1]);
+        if label == "Submission number" {
+            current = v();
+            continue;
+        }
+        if current != number {
+            continue;
+        }
+        match label.as_str() {
+            "Authors" => out.authors = v(),
+            "Title" => out.title = v(),
+            "Under review as" => out.kind = v(),
+            "Date requested" => out.requested_on = v(),
+            "Review deadline" => out.deadline = v(),
+            "Review requested by" => out.requested_by = v(),
+            "Keywords" => out.keywords = v(),
+            "Abstract" => out.abstract_text = cell_text(&cs[1]),
+            _ => {}
+        }
+    }
+    out.number = number.to_string();
+    // The agreement shown (and required by the page) when accepting.
+    out.agreement = doc
+        .select(&sel("input[name=Checkbox1]"))
+        .next()
+        .and_then(|el| el.ancestors().filter_map(ElementRef::wrap).find(|e| e.value().name() == "td"))
+        .map(|td| element_text(&td))
+        .unwrap_or_default();
+    Some(out)
+}
+
+static NOT_MORE_THAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"not more than (\d+) characters").unwrap());
+
+/// A conference review form (reviewform.pl with `Review_ID`): one framed
+/// section per question, its title ending in "*" when an answer is required.
+pub fn parse_conf_review_form(page: &Page) -> Option<ReviewForm> {
+    let form = page.form().filter(|f| f.action.ends_with("/reviewform.pl"))?;
+    let review_id = page.hidden("Review_ID")?;
+    let doc = page.doc();
+    let mut out = ReviewForm { review_id, ..Default::default() };
+    const SKIP: [&str; 4] = ["Countdown", "Command", "AutoSave", "Javascript_Now"];
+    // Fields per section, to know which starred sections hold a single question.
+    let mut per_section: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for el in doc.select(&sel("input, textarea, select")) {
+        let name = el.value().attr("name").unwrap_or("").to_string();
+        let tag = el.value().name();
+        let ty = if tag == "input" { el.value().attr("type").unwrap_or("text").to_lowercase() } else { tag.to_string() };
+        if name.is_empty() || SKIP.contains(&name.as_str()) || matches!(ty.as_str(), "hidden" | "submit" | "button" | "image" | "reset") {
+            continue;
+        }
+        let kind = match ty.as_str() {
+            "radio" | "checkbox" | "file" | "textarea" | "select" => ty.clone(),
+            _ => "text".to_string(),
+        };
+        let up = |name: &str| el.ancestors().filter_map(ElementRef::wrap).find(|e| e.value().name() == name);
+        let legend = up("fieldset").and_then(|f| f.select(&sel("legend")).next()).map(|l| element_text(&l)).unwrap_or_default();
+        let required = legend.trim_end().ends_with('*');
+        let section = legend.trim_end().trim_end_matches('*').trim().to_string();
+        let value = el.value().attr("value").unwrap_or("").to_string();
+        let checked = el.value().attr("checked").is_some();
+        let row = up("tr");
+        let row_cells: Vec<ElementRef> = row.as_ref().map(cells).unwrap_or_default();
+        let own_cell = up("td");
+        let others: Vec<String> = row_cells.iter().filter(|c| Some(c.id()) != own_cell.as_ref().map(|o| o.id())).map(element_text).filter(|t| !t.is_empty()).collect();
+        if kind == "radio" {
+            let label = others.join(" · ");
+            if let Some(f) = out.fields.iter_mut().find(|f| f.name == name) {
+                f.options.push(FormOption { value: value.clone(), label });
+                if checked {
+                    f.value = value;
+                }
+                continue;
+            }
+            per_section.entry(section.clone()).or_default().insert(name.clone());
+            out.fields.push(FormField {
+                name,
+                kind,
+                label: section.clone(),
+                help: String::new(),
+                options: vec![FormOption { value: value.clone(), label }],
+                value: if checked { value } else { String::new() },
+                required: required.then(|| format!("“{section}” needs an answer")),
+                max_len: None,
+                section,
+            });
+            continue;
+        }
+        // The question: the cell before the field; a bold start is its name, the rest help.
+        let first = row_cells.first().filter(|c| Some(c.id()) != own_cell.as_ref().map(|o| o.id()));
+        let (mut label, mut help) = (String::new(), String::new());
+        if let Some(c) = first {
+            let text = element_text(c);
+            let bold = c.select(&sel("b, strong")).next().map(|b| element_text(&b)).unwrap_or_default();
+            if !bold.is_empty() && text.starts_with(&bold) {
+                label = bold.clone();
+                help = text[bold.len()..].trim().to_string();
+            } else if text.chars().count() <= 60 {
+                label = text;
+            } else {
+                help = text;
+            }
+        }
+        if label.is_empty() {
+            label = section.clone();
+        }
+        let max_len = NOT_MORE_THAN.captures(&help).and_then(|c| c[1].parse().ok());
+        let current = match kind.as_str() {
+            "textarea" => el.text().collect::<String>().trim_start_matches('\n').to_string(),
+            "select" => el
+                .select(&sel("option[selected]"))
+                .next()
+                .map(|o| o.value().attr("value").map(str::to_string).unwrap_or_else(|| element_text(&o)))
+                .unwrap_or_default(),
+            "checkbox" => if checked { value.clone() } else { String::new() },
+            "file" => String::new(),
+            _ => value.clone(),
+        };
+        let options = if kind == "select" {
+            el.select(&sel("option")).map(|o| FormOption { value: o.value().attr("value").map(str::to_string).unwrap_or_else(|| element_text(&o)), label: element_text(&o) }).collect()
+        } else {
+            Vec::new()
+        };
+        if kind != "file" {
+            per_section.entry(section.clone()).or_default().insert(name.clone());
+        }
+        let required = (required && kind != "file").then(String::new);
+        out.fields.push(FormField { name, kind, section, label, help, options, value: current, required, max_len });
+    }
+    // A starred section with one question (an attachment aside): that answer is
+    // required. With several (the contributions), the site decides what is enough.
+    for f in out.fields.iter_mut() {
+        if f.required.as_deref() == Some("") {
+            f.required = (per_section.get(&f.section).map_or(0, |s| s.len()) == 1).then(|| format!("“{}” needs an answer", f.section));
+        }
+    }
+    out.can_save = form.controls.iter().any(|c| c.name == "Save" && c.kind == crate::page::Kind::Submit);
+    out.can_submit = form.controls.iter().any(|c| c.name == "Submit" && c.kind == crate::page::Kind::Submit);
+    out.number = page.hidden("Number").unwrap_or_default();
+    Some(out)
+}
+
 /// The "Accept or Decline a Review Invitation" page (confirmreview.pl).
 pub fn parse_invitation(page: &Page) -> Invitation {
     let doc = page.doc();
@@ -2130,7 +2524,12 @@ pub fn parse_conference_assignments(page: &Page, code: &str, venue: &str) -> Vec
             continue;
         }
         let status_raw = text(st);
-        let s = parse_status(&status_raw);
+        let mut s = parse_status(&status_raw);
+        // Not answered yet, a request only says when the review is due.
+        if s.state == "Due" {
+            s.state = "Requested".to_string();
+            s.date = None;
+        }
         let open = state_is_open(&s.state);
         out.push(Assignment {
             journal: code.to_string(),
@@ -2155,7 +2554,8 @@ pub fn parse_conference_assignments(page: &Page, code: &str, venue: &str) -> Vec
             reminders: s.reminders,
             recommendation: String::new(),
             can_inspect: false,
-            details_cmd: String::new(),
+            // The submission's file list ("Download").
+            details_cmd: commands_in(row).into_iter().find(|c| c.starts_with("Download")).unwrap_or_default(),
             other_actions: commands_in(row),
         });
     }
@@ -2704,6 +3104,84 @@ pub fn parse_log(page: &Page) -> std::collections::HashMap<String, Vec<Sent>> {
     out
 }
 
+/// The dated events of a paper's Log page, oldest first. An answer
+/// ("accepted"/"declined", which names only the reviewer's PIN) is given the
+/// review ID of the latest request to that PIN before it.
+pub fn parse_log_events(page: &Page) -> Vec<LogEvent> {
+    let doc = page.doc();
+    let rows: Vec<ElementRef> = doc.select(&sel("tr")).collect();
+    let Some(head) = rows.iter().map(tds).find(|cs| cs.iter().any(|c| element_text(c).trim() == "Timestamp")) else { return Vec::new() };
+    let names: Vec<String> = head.iter().map(|c| element_text(c).trim().to_string()).collect();
+    let (Some(time), Some(action)) = (names.iter().position(|x| x == "Timestamp"), names.iter().position(|x| x == "Action")) else { return Vec::new() };
+    let (field, new) = (names.iter().position(|x| x == "Field name"), names.iter().position(|x| x == "New value"));
+    let mut raw: Vec<(String, LogEvent)> = Vec::new();
+    for tr in &rows {
+        let cs = tds(tr);
+        let (Some(t), Some(a)) = (cs.get(time), cs.get(action)) else { continue };
+        let stamp = t.value().attr("value").unwrap_or("").to_string();
+        let date = stamp.get(..8).and_then(|v| NaiveDate::parse_from_str(v, "%Y%m%d").ok()).or_else(|| DATE_IN.find(&element_text(t)).and_then(|m| parse_date(m.as_str())));
+        let Some(date) = date else { continue };
+        let text = cell_text(a);
+        let text = text.trim();
+        let ev = |kind: &str, review_id: &str, pin: &str| LogEvent { date, kind: kind.to_string(), review_id: review_id.to_string(), pin: pin.to_string(), text: String::new() };
+        // A field the action changed: the paper's status (a decision, if the
+        // action is one) and its current version.
+        let cell = |i: Option<usize>| i.and_then(|i| cs.get(i)).map(|c| cell_text(c).trim().to_string()).unwrap_or_default();
+        let (name, value) = (cell(field), cell(new));
+        let changed = match name.as_str() {
+            "Status" if !value.is_empty() => {
+                let decision = text.starts_with("Publication decision") || text.starts_with("Ad hoc or interim decision");
+                Some(LogEvent { text: value.clone(), ..ev(if decision { "decision" } else { "status" }, "", "") })
+            }
+            // The final manuscript also counts as a version: not a new round of review.
+            "Current version" if !value.is_empty() => Some(LogEvent { text: value.clone(), ..ev(if text.starts_with("Final MS") { "final" } else { "version" }, "", "") }),
+            _ => None,
+        };
+        if let Some(c) = changed {
+            raw.push((stamp.clone(), c));
+        }
+        let e = if text.starts_with("New submission") {
+            ev("submitted", "", "")
+        } else if LOG_ASSIGNED.is_match(text) {
+            ev("assigned", "", "")
+        } else if let Some(c) = LOG_REQUEST.captures(text) {
+            ev("requested", &c[1], &c[2])
+        } else if let Some(c) = LOG_ANSWER.captures(text) {
+            ev(&c[2], "", &c[1])
+        } else if let Some(c) = LOG_CONFIRM.captures(text) {
+            ev("confirm", &c[1], "")
+        } else if let Some(c) = LOG_REMINDER.captures(text) {
+            ev("reminder", &c[1], "")
+        } else if let Some(c) = LOG_RECEIVED.captures(text) {
+            ev("received", &c[1], &c[2])
+        } else if let Some(c) = LOG_MESSAGE.captures(text) {
+            ev("message", &c[2], "")
+        } else if let Some(c) = LOG_CANCELED.captures(text) {
+            ev("canceled", &c[1], "")
+        } else {
+            continue;
+        };
+        raw.push((stamp, e));
+    }
+    // Newest first on the page: oldest first here (same time: page order reversed).
+    raw.reverse();
+    raw.sort_by(|a, b| (a.0.as_str(), a.1.date).cmp(&(b.0.as_str(), b.1.date)));
+    let mut out: Vec<LogEvent> = Vec::new();
+    let mut asked: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (_, mut e) in raw {
+        if e.kind == "requested" {
+            asked.insert(e.pin.clone(), e.review_id.clone());
+        } else if (e.kind == "accepted" || e.kind == "declined") && e.review_id.is_empty() {
+            e.review_id = asked.get(&e.pin).cloned().unwrap_or_default();
+        }
+        // One action may fill several rows (one per field changed).
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
 static SUBMISSION_NO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{2}-\d{3,6}\b").unwrap());
 
 /// "Previous submission ID" on a submission's details page.
@@ -2998,12 +3476,20 @@ pub fn parse_review_text(page: &Page) -> Option<ReviewText> {
 pub fn parse_submission_files(page: &Page) -> Option<Vec<FileLink>> {
     let doc = page.doc();
     let rows: Vec<ElementRef> = doc.select(&sel("tr")).collect();
-    let head = rows.iter().find(|tr| tds(tr).len() == 1 && element_text(tr).starts_with("Files of Submission"))?;
+    let head = rows.iter().find(|tr| tds(tr).len() == 1 && (element_text(tr).starts_with("Files of Submission") || element_text(tr).starts_with("Files for Submission")))?;
+    // Conferences: Download, Type of submission, Date, File type, Size in bytes, File name.
+    let conference = element_text(head).starts_with("Files for Submission");
     let mut out = Vec::new();
     for tr in rows_after(head) {
         let cs: Vec<String> = tds(&tr).iter().map(cell_text).collect();
         let Some(command) = commands_in(&tr).into_iter().next() else { continue };
         let at = |i: usize| cs.get(i).cloned().unwrap_or_default();
+        if conference {
+            let label = [at(1), at(3)].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+            let about = [at(2), if at(4).is_empty() { String::new() } else { format!("{} bytes", at(4)) }, at(5)].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+            out.push(FileLink { label, about, command });
+            continue;
+        }
         let label = [at(1), if at(2).is_empty() { String::new() } else { format!("version {}", at(2)) }].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(", ");
         let about = [at(3), at(4), at(0)].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
         out.push(FileLink { label: if label.is_empty() { cs.join(" ") } else { label }, about, command });
@@ -3216,6 +3702,14 @@ fn strip_tags(s: &str) -> String {
 }
 
 /// A short error or notice the server put on the page, if any.
+/// What an unexpected page says, for an error message: ": <its message>"
+/// (or the beginning of its text), or nothing.
+fn page_says(page: &Page) -> String {
+    let text = page.text().split_whitespace().collect::<Vec<_>>().join(" ");
+    let said = server_message(page).unwrap_or_else(|| text.chars().take(300).collect());
+    if said.is_empty() { String::new() } else { format!(": “{said}”") }
+}
+
 pub fn server_message(page: &Page) -> Option<String> {
     let t = page.text();
     let rx = Regex::new(r"(?i)[^.!?]*\b(incorrect|invalid|not recognized|wrong|error|failed|denied|not allowed|successfully|has been sent|was sent)\b[^.!?]*[.!?]?").unwrap();

@@ -57,7 +57,7 @@ pub struct InviteResult {
 }
 
 /// A name from your Reviewers list on the Request a Review page.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Candidate {
     pub pin: String,
     pub name: String,
@@ -79,7 +79,7 @@ pub struct Candidate {
     pub conflict: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct Author {
     pub name: String,
     pub affiliation: String,
@@ -87,7 +87,7 @@ pub struct Author {
 }
 
 /// What the Request a Review page says about the paper.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct PaperInfo {
     pub title: String,
     pub keywords: Vec<String>,
@@ -100,7 +100,7 @@ pub struct PaperInfo {
 
 /// A reviewer of an earlier version or of a previous submission, as
 /// "Current and Past Reviewers" on Request a Review lists them.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct PastReviewer {
     pub pin: String,
     pub name: String,
@@ -287,6 +287,10 @@ pub struct Invitation {
     pub abstract_text: String,
     /// The Download command of the manuscript, if listed.
     pub manuscript_cmd: String,
+    /// Conferences: the confidentiality agreement to tick before accepting (empty: none).
+    pub agreement: String,
+    /// Conferences: when the review was requested.
+    pub requested_on: String,
 }
 
 /// A conference where you review, from the site's Access page.
@@ -362,7 +366,7 @@ pub struct TagDetails {
     pub private: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Paper {
     /// Submission ID as used in hidden fields, e.g. "26-1234".
     pub id: String,
@@ -411,6 +415,26 @@ pub struct Review {
     /// What the paper's log records as sent to the reviewer about this
     /// review, oldest first (read only for papers with an open review).
     pub sent: Vec<Sent>,
+}
+
+/// A dated event of a paper's Log page: "submitted", "assigned",
+/// "requested", "accepted", "declined", "confirm" (confirmation request),
+/// "reminder" (review reminder), "message", "canceled", "received" (review
+/// submitted), "status" (the paper's new status in `text`), "decision"
+/// (publication or ad hoc decision: the new status in `text`), "version"
+/// (the new current version in `text`) or "final" (the version number given
+/// to the final manuscript). `review_id` and `pin` when the event
+/// names them.
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
+pub struct LogEvent {
+    pub date: NaiveDate,
+    pub kind: String,
+    #[serde(default)]
+    pub review_id: String,
+    #[serde(default)]
+    pub pin: String,
+    #[serde(default)]
+    pub text: String,
 }
 
 /// A confirmation request or a message to a reviewer, from the paper's log.
@@ -646,4 +670,37 @@ pub struct DecisionDraft {
     /// Overwrite the current draft instead of saving a new one.
     #[serde(default)]
     pub overwrite: bool,
+}
+
+/// A person found by the delegate page's *Look up* (surname search).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DelegateCandidate {
+    pub pin: String,
+    pub name: String,
+    /// Affiliation and country, as listed.
+    pub about: String,
+}
+
+/// A conference's "Manage Review Delegate Assignment" page (mngdelegate.pl).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DelegatePage {
+    pub review_id: String,
+    pub number: String,
+    pub title: String,
+    /// The delegate saved on the review and how the page names them
+    /// ("Name, e-mail"); empty when there is none.
+    pub pin: String,
+    pub who: String,
+    /// "No delegate reviewer assigned", "Not yet invited", …
+    pub history: String,
+    /// What the site says it just did ("The delegate's PIN was successfully saved").
+    pub message: String,
+    /// The PIN in the box and whom *Check* found for it.
+    pub checked_pin: String,
+    pub checked: String,
+    pub results: Vec<DelegateCandidate>,
+    pub can_save: bool,
+    pub can_delete: bool,
+    /// The invitation panel is offered (a delegate saved, the invitation not yet sent).
+    pub can_invite: bool,
 }

@@ -43,6 +43,9 @@ pub struct Config {
     /// Log in with the saved password when Docket starts (needed to open at login).
     #[serde(default)]
     pub auto_login: bool,
+    /// Keep a copy of the sites' lists on this computer (sitecache.rs); None: on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_site_copy: Option<bool>,
     #[serde(default)]
     pub automation: Automation,
     #[serde(default)]
@@ -183,6 +186,11 @@ pub struct TableDefaults {
 }
 
 impl Config {
+    /// Whether to keep a copy of the sites' lists (on unless turned off).
+    pub fn keeps_site_copy(&self) -> bool {
+        self.keep_site_copy.unwrap_or(true)
+    }
+
     pub fn login_for(&self, site: &str) -> Option<String> {
         self.logins.get(site).cloned().or_else(|| if site == crate::papercept::SITES[0].0 { self.login_id.clone() } else { None })
     }
@@ -550,10 +558,16 @@ fn vault() -> std::sync::MutexGuard<'static, Vault> {
     VAULT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Tests, and a debug build run on a test settings folder (DOCKET_CONFIG_DIR),
+/// never use the real password store: no password saved, none read.
+fn no_vault() -> bool {
+    cfg!(test) || (cfg!(debug_assertions) && std::env::var_os("DOCKET_CONFIG_DIR").is_some())
+}
+
 /// The saved password (macOS Keychain, entry “Docket / all sites”).
 #[cfg(target_os = "macos")]
 pub fn get_password(login_id: &str) -> Option<String> {
-    if cfg!(test) {
+    if no_vault() {
         return None;
     }
     vault().get(&Keychain, login_id)
@@ -561,7 +575,7 @@ pub fn get_password(login_id: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub fn set_password(login_id: &str, password: &str) -> Result<()> {
-    if cfg!(test) {
+    if no_vault() {
         return Ok(());
     }
     vault().set(&Keychain, login_id, password)
@@ -569,7 +583,7 @@ pub fn set_password(login_id: &str, password: &str) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn delete_password(login_id: &str) -> Result<()> {
-    if cfg!(test) {
+    if no_vault() {
         return Ok(());
     }
     vault().delete(&Keychain, login_id)
@@ -579,7 +593,7 @@ pub fn delete_password(login_id: &str) -> Result<()> {
 /// system keyring (Secret Service: GNOME Keyring, KWallet).
 #[cfg(any(windows, target_os = "linux"))]
 pub fn get_password(login_id: &str) -> Option<String> {
-    if cfg!(test) {
+    if no_vault() {
         return None;
     }
     keyring::Entry::new(SERVICE, login_id).ok()?.get_password().ok()
@@ -587,7 +601,7 @@ pub fn get_password(login_id: &str) -> Option<String> {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub fn set_password(login_id: &str, password: &str) -> Result<()> {
-    if cfg!(test) {
+    if no_vault() {
         return Ok(());
     }
     keyring::Entry::new(SERVICE, login_id)?.set_password(password)?;
@@ -596,7 +610,7 @@ pub fn set_password(login_id: &str, password: &str) -> Result<()> {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub fn delete_password(login_id: &str) -> Result<()> {
-    if cfg!(test) {
+    if no_vault() {
         return Ok(());
     }
     match keyring::Entry::new(SERVICE, login_id)?.delete_credential() {

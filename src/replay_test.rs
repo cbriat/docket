@@ -62,6 +62,11 @@ pub(crate) fn serve(dir: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let (seen2, base2) = (seen.clone(), base.clone());
     // Commands naming one paper or review ("Reviews<paper>", …) and the saved page each opens.
     let named: HashMap<String, String> = xv("replay").as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+    // A conference's delegate page: each command answered with the page saved after it.
+    let delegate: HashMap<String, String> = [("CheckPIN.x", "check"), ("SaveDelegatePIN.x", "save"), ("DeleteDelegate.x", "delete"), ("Lookup.x", "lookup")]
+        .iter()
+        .filter_map(|(c, k)| xv("delegate").get(*k).and_then(|v| v.as_str()).map(|f| (c.to_string(), f.to_string())))
+        .collect();
     std::thread::spawn(move || {
         for mut rq in server.incoming_requests() {
             let mut body = Vec::new();
@@ -84,6 +89,7 @@ pub(crate) fn serve(dir: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
                 .unwrap_or_default();
             let file = match (path.as_str(), cmd.as_str()) {
                 (_, c) if named.contains_key(c) => named[c].as_str(),
+                (p, c) if p.ends_with("/mngdelegate.pl") && delegate.contains_key(c) => delegate[c].as_str(),
                 (p, _) if p.ends_with("/conferences/scripts/start.pl") && rq.method().as_str() == "GET" => "START",
                 (p, "Login.x") if p.ends_with("/conferences/scripts/start.pl") => "Log in.html",
                 (p, "Login.x") if p.ends_with("/conferences/scripts/login.pl") => "Access page.html",
@@ -137,7 +143,8 @@ pub(crate) fn serve(dir: String) -> (String, Arc<Mutex<Vec<Seen>>>) {
                     encoding_rs::WINDOWS_1252.decode(&bytes).0.into_owned()
                 }
             };
-            let html = html.replace("https://css.paperplaza.net", &base2).replace("http://css.paperplaza.net", &base2);
+            let html = html.replace("https://css.paperplaza.net", &base2).replace("http://css.paperplaza.net", &base2)
+                .replace("https://controls.papercept.net", &base2).replace("http://controls.papercept.net", &base2);
             // The saved Request a Review page is of another paper: served as the paper's own.
             let html = if file == "Request a Review.html" { html.replace(&x("request_page.paper"), &x("paper.id")) } else { html };
             // The saved Archive pages are of another paper too.
@@ -1275,7 +1282,7 @@ fn review_replay() {
     v.set_page_for_test(pending());
     assert!(format!("{:#}", v.save_review(&rid, &values, None, false, false).unwrap_err()).contains("viewer mode"));
     v.set_page_for_test(pending());
-    assert!(format!("{:#}", v.answer_invitation(&rid, true, "").unwrap_err()).contains("viewer mode"));
+    assert!(format!("{:#}", v.answer_invitation(&rid, true, "", false).unwrap_err()).contains("viewer mode"));
     let posted = |from: usize| seen.lock().unwrap()[from..].iter().map(|q| String::from_utf8_lossy(&q.body).to_string()).collect::<Vec<_>>();
     assert!(posted(before).iter().all(|b| !b.contains("Decision") && !b.contains("FieldList")), "nothing was sent");
 
@@ -1316,7 +1323,7 @@ fn review_replay() {
     // Accept: the choice and the note are sent; the workspace check then reports the outcome.
     let before = seen.lock().unwrap().len();
     s.set_page_for_test(pending());
-    let _ = s.answer_invitation(&rid, true, "Happy to help.");
+    let _ = s.answer_invitation(&rid, true, "Happy to help.", false);
     let sent = posted(before);
     assert!(sent.iter().any(|b| b.contains("Decision=Accept") && b.contains("Cover_note=Happy+to+help.") && b.contains("Command=Submit")), "{sent:?}");
 }
@@ -1345,4 +1352,231 @@ fn tag_pages() {
     let d = crate::papercept::parse_tag_box(&page, &x("tags.id"));
     assert_eq!(d.label, x("tags.label"));
     assert!(d.private && d.memo.is_empty() && d.lines.len() >= 4, "{d:?}");
+}
+
+#[test]
+#[ignore]
+fn paper_log_events() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/Log report.html")).unwrap()).0.into_owned();
+    let page = crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/log.pl", html);
+    let ev = crate::papercept::parse_log_events(&page);
+    for kind in ["submitted", "assigned", "requested", "accepted", "declined", "confirm", "message", "canceled", "status"] {
+        assert_eq!(ev.iter().filter(|e| e.kind == kind).count(), xn(&format!("log.events.{kind}")), "{kind}");
+    }
+    assert!(ev.windows(2).all(|w| w[0].date <= w[1].date), "oldest first");
+    assert_eq!(ev[0].kind, "submitted");
+    // Every answer is matched to the request before it, of the same reviewer.
+    for (i, e) in ev.iter().enumerate().filter(|(_, e)| e.kind == "accepted" || e.kind == "declined") {
+        assert!(ev[..i].iter().any(|r| r.kind == "requested" && r.review_id == e.review_id && r.pin == e.pin && r.date <= e.date), "{e:?}");
+    }
+}
+
+/// The Logs of a paper decided and forwarded to the publisher, and of a paper
+/// with two versions: decisions, status changes, versions, reviews received.
+#[test]
+#[ignore]
+fn paper_log_decisions_and_versions() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    for which in ["decided", "revised"] {
+        let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/{}", x(&format!("log.{which}.file")))).unwrap()).0.into_owned();
+        let page = crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/log.pl", html);
+        let ev = crate::papercept::parse_log_events(&page);
+        for kind in ["requested", "accepted", "declined", "confirm", "reminder", "received", "canceled", "status", "decision", "version", "final"] {
+            assert_eq!(ev.iter().filter(|e| e.kind == kind).count(), xn(&format!("log.{which}.{kind}")), "{which}: {kind}");
+        }
+        assert!(ev.windows(2).all(|w| w[0].date <= w[1].date), "oldest first");
+        let decisions: Vec<&str> = ev.iter().filter(|e| e.kind == "decision").map(|e| e.text.as_str()).collect();
+        let want = xs(&format!("log.{which}.decisions"));
+        assert_eq!(decisions.len(), want.len());
+        assert!(decisions.iter().zip(&want).all(|(d, w)| d.starts_with(w.as_str())), "{which}: {decisions:?}");
+        // Each review received names a review that was requested.
+        for e in ev.iter().filter(|e| e.kind == "received") {
+            assert!(ev.iter().any(|r| r.kind == "requested" && r.review_id == e.review_id && r.pin == e.pin), "{which}: {e:?}");
+        }
+        // A new version comes after the decision on the one before.
+        for v in ev.iter().filter(|e| e.kind == "version" && e.text != "1") {
+            assert!(ev.iter().any(|d| d.kind == "decision" && d.date <= v.date), "{which}: version {} before any decision", v.text);
+        }
+    }
+    let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/{}", x("log.decided.file"))).unwrap()).0.into_owned();
+    let ev = crate::papercept::parse_log_events(&crate::page::Page::parse("https://css.paperplaza.net/journals/tac/scripts/log.pl", html));
+    assert_eq!(ev.iter().filter(|e| e.kind == "status").last().map(|e| e.text.as_str()), Some("Forwarded to publisher"));
+}
+
+/// A conference on another PaperCept site (ECC on controls.papercept.net): its
+/// workspace, a request to answer, its review form and its file list.
+#[test]
+#[ignore]
+fn conference_reviewing() {
+    let Ok(dir) = std::env::var("DOCKET_CAPTURES") else { return };
+    use crate::papercept::{parse_conf_invitation, parse_conf_review_form, parse_conference_assignments, parse_submission_files};
+    let read = |f: &str, script: &str, base: &str| {
+        let html = encoding_rs::WINDOWS_1252.decode(&std::fs::read(format!("{dir}/{}", x(f))).unwrap()).0.into_owned();
+        let html = html.replace("https://controls.papercept.net", base).replace("http://controls.papercept.net", base);
+        crate::page::Page::parse(&format!("{base}/conferences/scripts/{script}"), html)
+    };
+    let site = "https://controls.papercept.net";
+    let rid = x("ecc.review_id");
+    // The workspace: the request not yet answered, the reviews submitted, a canceled one.
+    let rows = parse_conference_assignments(&read("ecc.pending", "revspace.pl", site), "conf:ecc", "ECC");
+    assert_eq!(rows.len(), xn("ecc.rows"));
+    assert_eq!(rows.iter().filter(|a| a.state == "Submitted").count(), xn("ecc.submitted"));
+    assert_eq!(rows.iter().filter(|a| a.state == "Canceled").count(), xn("ecc.canceled"));
+    let req = rows.iter().find(|a| a.review_id == rid).unwrap();
+    assert_eq!((req.state.as_str(), req.number.as_str(), req.details_cmd.as_str()), ("Requested", x("ecc.number").as_str(), x("ecc.files_cmd").as_str()));
+    assert!(req.due.is_some() && req.state_date.is_none());
+    assert!(req.other_actions.contains(&format!("Confirm{rid}")) && req.other_actions.contains(&format!("ReviewPaper{rid}")));
+    let after = parse_conference_assignments(&read("ecc.confirmed", "revspace.pl", site), "conf:ecc", "ECC");
+    let now = after.iter().find(|a| a.review_id == rid).unwrap();
+    assert_eq!(now.state, "Confirmed");
+    assert!(now.due.is_some() && !now.other_actions.iter().any(|c| c.starts_with("Confirm")));
+
+    // The request: its paper, the agreement to tick to accept.
+    let inv = parse_conf_invitation(&read("ecc.invitation", "confirm.pl", site), &x("ecc.number")).unwrap();
+    assert_eq!((inv.review_id.as_str(), inv.number.as_str(), inv.kind.as_str()), (rid.as_str(), x("ecc.number").as_str(), x("ecc.kind").as_str()));
+    assert!(!inv.title.is_empty() && !inv.authors.is_empty() && !inv.deadline.is_empty() && !inv.requested_on.is_empty() && inv.abstract_text.len() > 200);
+    assert!(inv.agreement.contains("confidential"), "{}", inv.agreement);
+    assert!(parse_conf_invitation(&read("ecc.invitation", "confirm.pl", site), "1").is_none(), "another submission is not on the page");
+
+    // The review form: drop-down menus, the grades, two texts and an attachment.
+    let form = parse_conf_review_form(&read("ecc.form", "reviewform.pl", site)).unwrap();
+    assert_eq!((form.review_id.as_str(), form.fields.len(), form.can_save, form.can_submit), (rid.as_str(), xn("ecc.fields"), true, true));
+    let required: Vec<&str> = form.fields.iter().filter(|f| f.required.is_some()).map(|f| f.name.as_str()).collect();
+    assert_eq!(required, xv("ecc.required").as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>());
+    let grade = form.fields.iter().find(|f| f.name == "Overall_assessment").unwrap();
+    assert_eq!((grade.kind.as_str(), grade.options.len()), ("radio", xn("ecc.grades")));
+    assert!(grade.options[0].label.contains(" · "), "grade, assessment and action: {}", grade.options[0].label);
+    let confidence = form.fields.iter().find(|f| f.name == "Confidence").unwrap();
+    assert_eq!((confidence.kind.as_str(), confidence.options[0].value.as_str()), ("select", ""), "an empty first choice");
+    assert!(!confidence.help.is_empty());
+    assert_eq!(form.fields.iter().find(|f| f.name == "Confidential_comments").unwrap().max_len, Some(xn("ecc.confidential_max")));
+    let file = form.fields.iter().find(|f| f.kind == "file").unwrap();
+    assert_eq!((file.label.as_str(), file.required.is_none()), ("Attachment", true));
+
+    // The file list.
+    let files = parse_submission_files(&read("ecc.files", "reviewerfiles.pl", site)).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].command, x("ecc.ms_cmd"));
+    assert!(files[0].label.starts_with("First submission") && files[0].about.contains("bytes"), "{:?}", files[0]);
+
+    // Acting on it, through the replay (a login on IEEE CSS whose conference is
+    // shown the ECC pages).
+    let (base, seen) = serve(dir.clone());
+    let conf = format!("conf:{}", x("conferences.conf_id"));
+    let open = |viewer: bool| {
+        let mut s = Session::new(None, viewer).unwrap().with_portal(&format!("{base}/conferences/scripts/"));
+        s.login("someone@example.org", "x").unwrap();
+        s.enter_reviewer(&conf).unwrap();
+        s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+        s
+    };
+    let posted = |from: usize| seen.lock().unwrap()[from..].iter().map(|q| String::from_utf8_lossy(&q.body).to_string()).collect::<Vec<_>>();
+    let mut s = open(false);
+    assert_eq!(s.invitation(&rid).unwrap().number, x("ecc.number"));
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let pdf = s.invitation_manuscript(&rid).unwrap();
+    assert!(pdf.bytes.starts_with(b"%PDF"));
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    assert_eq!(s.review_form(&rid).unwrap().fields.len(), xn("ecc.fields"));
+
+    // Viewer mode: nothing is answered or saved.
+    let mut v = open(true);
+    let before = seen.lock().unwrap().len();
+    assert!(format!("{:#}", v.answer_invitation(&rid, true, "", true).unwrap_err()).contains("viewer mode"));
+    v.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("Confidence".to_string(), "Confident".to_string());
+    values.insert("Overall_assessment".to_string(), "B".to_string());
+    values.insert("Confidential_comments".to_string(), "Fine.".to_string());
+    values.insert("Comments_for_author".to_string(), "Line one.\nLine two.".to_string());
+    assert!(format!("{:#}", v.save_review(&rid, &values, None, false, false).unwrap_err()).contains("viewer mode"));
+    assert!(posted(before).iter().all(|b| !b.contains("Decision") && !b.contains("Fine.")), "nothing was sent");
+
+    // Accepting needs the agreement; then the choice, the note and the agreement are sent for this submission only.
+    let number = x("ecc.number");
+    let before = seen.lock().unwrap().len();
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    assert!(format!("{:#}", s.answer_invitation(&rid, true, "Glad to.", false).unwrap_err()).contains("confidentiality"));
+    assert!(posted(before).iter().all(|b| !b.contains("Decision")), "nothing sent without the agreement");
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let _ = s.answer_invitation(&rid, true, "Glad to.", true);
+    let sent = posted(before);
+    let answer = sent.iter().find(|b| b.contains(&format!("Decision{number}="))).expect("the answer was sent");
+    let pairs = |b: &str| b.split('&').map(str::to_string).collect::<Vec<_>>();
+    for want in [format!("Decision{number}=Accept"), format!("Cover_note{number}=Glad+to."), "Checkbox1=on".to_string(), "Submit=Submit".to_string()] {
+        assert!(pairs(answer).contains(&want), "{want} missing");
+    }
+    // Declining needs no agreement.
+    let before = seen.lock().unwrap().len();
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let _ = s.answer_invitation(&rid, false, "", false);
+    let decline = posted(before).into_iter().find(|b| b.contains(&format!("Decision{number}="))).unwrap();
+    assert!(pairs(&decline).contains(&format!("Decision{number}=Decline")) && !pairs(&decline).contains(&"Checkbox1=on".to_string()));
+
+    // Save: the values, the time stamp and the Save button; the check afterwards
+    // cannot pass here (the replay keeps nothing) and says so.
+    let before = seen.lock().unwrap().len();
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let err = s.save_review(&rid, &values, Some(("review.pdf", b"%PDF-1.4")), false, false).unwrap_err();
+    let save = posted(before).into_iter().find(|b| b.contains("Fine.")).expect("the form was sent");
+    for want in ["Confident", "name=\"Overall_assessment\"", "Line one.\r\nLine two.", "name=\"Save\"", "filename=\"review.pdf\"", "name=\"Javascript_Now\""] {
+        assert!(save.contains(want), "{want} missing");
+    }
+    assert!(!save.contains("name=\"Submit\"") && !save.contains("FieldList"));
+    assert!(!format!("{err:#}").contains("viewer mode"), "{err:#}");
+    // Submit: refused before sending while a required answer is missing.
+    let mut partial = values.clone();
+    partial.insert("Comments_for_author".to_string(), String::new());
+    let before = seen.lock().unwrap().len();
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    assert!(format!("{:#}", s.save_review(&rid, &partial, None, false, true).unwrap_err()).contains("Comments to authors"));
+    assert!(posted(before).iter().all(|b| !b.contains("name=\"Submit\"")), "nothing submitted");
+    // Too long a text is refused before anything is sent.
+    let mut long = values.clone();
+    long.insert("Confidential_comments".to_string(), "x".repeat(xn("ecc.confidential_max") + 1));
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    assert!(format!("{:#}", s.save_review(&rid, &long, None, false, false).unwrap_err()).contains("at most"));
+    // With every answer, Submit is the button clicked.
+    let before = seen.lock().unwrap().len();
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let _ = s.save_review(&rid, &values, None, false, true);
+    assert!(posted(before).iter().any(|b| b.contains("name=\"Submit\"") && b.contains("Fine.")), "submitted");
+
+    // A delegate reviewer (once the review is accepted): the page, a look-up, a
+    // PIN checked, saved and removed again.
+    let confirmed = || read("ecc.confirmed", "revspace.pl", &base);
+    assert_eq!(x("delegate.review_id"), rid);
+    s.set_page_for_test(confirmed());
+    let d = s.delegate_page(&rid).unwrap();
+    assert_eq!((d.review_id.as_str(), d.number.as_str(), d.pin.as_str(), d.history.as_str()), (rid.as_str(), x("ecc.number").as_str(), "", "No delegate reviewer assigned"));
+    assert!(d.can_save && !d.can_delete && !d.can_invite && !d.title.is_empty());
+    let d = s.delegate_lookup(&rid, &x("delegate.lookup_name")).unwrap();
+    assert_eq!(d.results.len(), xn("delegate.results"));
+    assert!(d.results.iter().all(|r| r.pin.chars().all(|c| c.is_ascii_digit()) && r.name.contains(' ') && !r.about.is_empty()));
+    assert!(s.delegate_lookup(&rid, "x").is_err(), "two letters at least");
+    let pin = x("delegate.pin");
+    let d = s.delegate_check(&rid, &pin).unwrap();
+    assert_eq!(d.checked_pin, pin);
+    assert!(d.checked.contains('@') && d.checked.contains(", "), "name, e-mail: {} chars", d.checked.len());
+    assert!(s.delegate_check(&rid, "12a").is_err());
+    let before = seen.lock().unwrap().len();
+    let d = s.delegate_save(&rid, &pin).unwrap();
+    assert_eq!((d.pin.as_str(), d.history.as_str()), (pin.as_str(), "Not yet invited"));
+    assert!(d.who.contains('@') && d.can_delete && d.can_invite && d.message.contains("successfully saved"), "{}", d.message);
+    let sent = posted(before);
+    assert!(sent.iter().any(|b| b.contains("Command=CheckPIN") && b.contains(&format!("dPIN={pin}"))), "checked first");
+    assert!(sent.iter().any(|b| b.contains("Command=SaveDelegatePIN") && b.contains(&format!("dPIN={pin}"))), "then saved");
+    assert!(sent.iter().all(|b| !b.contains("SendInvitation=") && !b.contains("CreatePIN.x=CreatePIN")), "no invitation sent, no PIN created");
+    let d = s.delegate_delete(&rid).unwrap();
+    assert_eq!((d.pin.as_str(), d.history.as_str()), ("", "No delegate reviewer assigned"));
+    assert!(d.message.contains("successfully deleted"));
+    // Viewer mode: the page, a look-up and a check, but no saving.
+    let mut v = open(true);
+    v.set_page_for_test(confirmed());
+    assert!(v.delegate_page(&rid).is_ok());
+    assert_eq!(v.delegate_lookup(&rid, &x("delegate.lookup_name")).unwrap().results.len(), xn("delegate.results"));
+    let before = seen.lock().unwrap().len();
+    assert!(format!("{:#}", v.delegate_save(&rid, &pin).unwrap_err()).contains("viewer mode"));
+    assert!(posted(before).iter().all(|b| !b.contains("Command=SaveDelegatePIN")), "nothing saved");
 }

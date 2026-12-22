@@ -214,6 +214,40 @@ review's due date once it is received, so lateness is known for reviews Docket
 saw while they were open. *Find reviewers* shows the same summary under each
 name ("With you: …").
 
+The track record also gives how fast the reviewer answers a request (median
+days from the request to agreeing or declining, from the paper's Log),
+requests left unanswered (canceled with no answer), the share of reviews on
+time, and a **timeliness grade** from A (best) to E: the weighted mean of
+the share of reviews received by their due date (weight 4), the days to
+answer (2.5; 2 days or less is best, 14 or more worst), the requests not
+left unanswered (2) and the reminders per review (1.5; none is best, 3 or
+more worst), over what is known. It is given once two requests are
+finished and the share on time or the days to answer is known.
+
+**Timeline** (button above the table, or ⇧⌘L) shows, in its own window,
+each paper of the list from its submission to today or its latest decision:
+a bar coloured by phase (finding reviewers: until the second reviewer
+agrees; under review: until the last review is in; waiting for the
+decision; with the authors, between a decision and the next version), each
+decision marked ⚑ with its wording, and, for an accepted paper, the final
+files until PaperPlaza forwards the paper to the publisher (★), the last
+step it records. These dates come from the paper's Log; until it is read,
+from the review list (then an earlier version's decision is not placed and
+the time up to the next version is hatched). Click a paper for a line per
+reviewer: asked, confirmation requests, agreed or declined, due date (and
+the first one if extended), review reminders, received (red when late). Tick *Papers with any status* first to include
+past papers. *Statistics* gives the median days (and the middle half) from
+submission to the first and the final decision and to the publisher, from
+acceptance to the publisher, of each phase, the reviewers' answers and review times, lateness, invitations
+agreed, declined or unanswered and requests per version, by year of
+submission. *Reviewers* lists every reviewer seen on the site, every
+journal, with their measures and grade, sorted by any column.
+
+For the dates, the window reads each paper's Log page from PaperPlaza, one
+paper after the other while you look (*Stop* keeps what was read). A Log is
+kept on this computer and read again only when the paper has changed or is
+still open (at most once a day), so the first opening takes longest.
+
 **Notifications** (macOS; Settings → General): when a review comes in, when an
 open review passes its due date (again after an extension), and when all the
 reviews of a paper's current version are in. For these, Docket reads the open
@@ -533,15 +567,39 @@ Docket → *Settings…* ⌘, (or the menu-bar icon, or *Settings* in the browse
 - **Accounts & data**: the sites you use, their logins and saved passwords
   (save, test, forget), automatic connection, viewer mode, the
   simultaneous-logins test, export or import the settings, open the settings
-  folder.
+  folder, the stored copy of the sites' lists (below).
 - **Activity**: everything Docket sent or changed by itself (invitations,
   cancellations, site notes, problems), searchable, exportable to CSV.
+
+### Stored site data
+
+To open faster, Docket keeps a copy of what it last read (Settings → Accounts &
+data → *Keep a copy of the sites' lists on this computer*, on unless you turn
+it off):
+
+- **The last list of each journal and role.** It shows at once when you open
+  the role (the counts line says "copy stored at 14:32, reading … again")
+  while Docket reads the list again, then the fresh list replaces it. Nothing
+  can be sent until then: menu items say why, and anything sent is refused.
+  If reading fails, the stored copy stays with the error and *Try again*.
+- **Reviewers lists** (Find reviewers and invite) and **reviewers looked up by
+  PIN**, reused for 7 days. The window says when the list was read; *Read it
+  again* reads it anew.
+- **Abstracts and keywords.**
+
+Review texts and files are never kept. The copy is in the settings folder
+(`site-cache`), not in a settings export. *Forget the stored copy* deletes it,
+and so does turning the option off.
 
 ### Reading reviews and PDFs
 
 - **As editor**: right-click a reviewer → *Read the review* (the whole form
   from its *Review Details* page, confidential comments included), or a
-  paper → *Read the submitted reviews*. Files attached to a review open from
+  paper → *Read the submitted reviews*. Right-click a reviewer → *Past reviews
+  by this reviewer* shows their other submitted reviews among the papers in
+  the list (this paper's earlier versions first), each with how many words
+  it has: a quick way to judge whether a late reviewer is worth waiting for
+  (tick *Papers with any status* to include closed papers). Files attached to a review open from
   the review window. Right-click a paper → *Open the manuscript (PDF)* opens
   the current version.
 - **As reviewer**: right-click a paper → *Read the reviews* (PaperPlaza's
@@ -573,8 +631,18 @@ reviews and decision only once your own review of it is in, so for a revised
 paper you are reviewing again it shows the earlier rounds.
 
 *This site* also reads the conferences where your Access page shows
-"Reviewer of submission …" (CDC, ACC, …); their rows can be listed and their
-deadlines followed, not yet answered or reviewed from Docket. Each such
+"Reviewer of submission …" (CDC, ACC, ECC, …). Their requests are answered
+and their reviews written as for the journals: right-click → *Accept or
+decline…* (to accept, tick the conference's confidentiality agreement; other
+requests on the same page stay on "I will decide later"), *Write the
+review…* (the conference's own form: Save keeps a draft, Submit sends it),
+*Open the paper (files)…*. The other reviews and *History of this paper* are
+not shown for conferences. Once a conference review is accepted, *Delegate reviewer…*
+finds a delegate (a doctoral student, a junior colleague) by surname or PIN,
+checks the PIN (name and e-mail), saves them as the review's delegate or
+removes them. Saving sends nothing: the invitation is sent on PaperCept
+(*Delegate* → *Compose and send an invitation email…* → *Send*), as Docket has
+not seen that step yet. Docket never creates PINs. Each such
 conference is also in the journal menu, to open its list on its own. A
 conference workspace has no "Show all items": Docket leaves out its past and
 canceled reviews unless *Past reviews too* is ticked, as for the journals. *All sites*
@@ -704,6 +772,8 @@ automation on one of them (Settings → Automation), or both will send.
 | Automatic invitations | `~/Library/Application Support/Docket/schedules.json` |
 | Your memos on reviews | `~/Library/Application Support/Docket/memos.json` |
 | Review requests seen (track records) | `~/Library/Application Support/Docket/history.json` |
+| Papers' Logs read for the timeline | `~/Library/Application Support/Docket/paper-logs.json` |
+| Stored copy of the sites' lists, Reviewers lists, PIN lookups, abstracts | `~/Library/Application Support/Docket/site-cache/` (Settings → Accounts & data) |
 | Notifications already shown | `~/Library/Application Support/Docket/alerts.json` |
 | Deadlines for the calendar file | `~/Library/Application Support/Docket/deadlines.json` (the file itself: `~/Downloads/Docket deadlines.ics`) |
 | Site notes: settings, what was sent, notes waiting for approval | `~/Library/Application Support/Docket/notes.json` |
@@ -762,7 +832,9 @@ Not supported yet, for lack of saved pages:
 - the submission menu's *Files* page (other versions and supplementary
   files); the reviewer's file list has only been seen empty;
 - reviewer actions (accept, decline, submit a review);
-- conference workspaces, including conference reviewer roles;
+- sending a conference delegate's invitation (done on the site for now);
+- what a conference shows after a review is saved or submitted (checked by
+  reading the form or the workspace again), and a conference request declined;
 - editor pages on ifac-sms.org and controls.papercept.net (only their Access
   pages and the Automatica reviewer workspace have been seen).
 

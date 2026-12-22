@@ -106,6 +106,51 @@ button.chip { cursor: pointer; background: var(--panel); color: var(--text); }
 #bar.show { display: flex; }
 dialog { border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(820px, 94vw); background: var(--panel); color: var(--text); box-shadow: 0 20px 60px rgba(0,0,0,.3); }
 dialog.wide { width: min(1240px, 96vw); }
+dialog.tlw { width: min(1500px, 98vw); }
+.tl-body { overflow-x: hidden; }
+.tl { position: relative; font-size: 12px; }
+.tl-row, .tl-axis { display: grid; grid-template-columns: 250px 1fr; align-items: stretch; }
+.tl-row { height: 24px; border-bottom: 1px solid var(--line); }
+.tl-row.lane { height: 18px; border-bottom: 0; }
+.tl-lab { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-right: 8px; align-self: center; }
+.tl-paper { cursor: pointer; }
+.tl-paper:hover { background: var(--sel); }
+.tl-chart { position: relative; }
+.tl-axis { height: 24px; position: sticky; top: 0; background: var(--panel); z-index: 2; border-bottom: 1px solid var(--line); }
+.tl-tick { position: absolute; top: 5px; font-size: 11px; color: var(--muted); white-space: nowrap; padding-left: 3px; }
+.tl-over { position: absolute; top: 0; bottom: 0; left: 250px; pointer-events: none; }
+.tl-grid { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); opacity: .6; }
+.tl-grid.year { opacity: 1; }
+.tl-grid.today { background: var(--danger); opacity: .7; }
+.tl-seg { position: absolute; top: 7px; height: 10px; border-radius: 2px; }
+.tl-seg.finding, .tl-key.finding { background: var(--warn); }
+.tl-seg.review, .tl-key.review { background: var(--accent); }
+.tl-seg.deciding, .tl-key.deciding { background: #9b7be0; }
+.tl-seg.check, .tl-key.check { background: var(--muted); }
+.tl-seg.authors, .tl-key.authors { background: repeating-linear-gradient(90deg, var(--muted) 0 6px, transparent 6px 9px); opacity: .8; }
+.tl-seg.production, .tl-key.production { background: #2bb3a3; }
+.tl-mk.pub { color: #e3b341; font-size: 13px; }
+.tl-mk.fin { color: var(--text); }
+.tl-mk.conf { color: var(--muted); }
+.tl-seg.between, .tl-key.between { background: repeating-linear-gradient(45deg, var(--muted) 0 3px, transparent 3px 7px); opacity: .7; }
+.lane .tl-seg { top: 8px; height: 2px; border-radius: 0; }
+.lane .tl-seg.wait { background: none; border-top: 2px dotted var(--muted); height: 0; }
+.lane .tl-seg.work { background: var(--ok); }
+.lane .tl-seg.work.late { background: var(--danger); }
+.tl-mk { position: absolute; top: 50%; transform: translate(-50%, -50%); line-height: 1; font-size: 11px; cursor: default; }
+.tl-mk.ver { font-size: 10px; font-weight: 600; color: var(--muted); top: 0; transform: translate(-50%, 0); }
+.tl-mk.dec { color: var(--text); font-size: 13px; }
+.tl-mk.acc, .tl-mk.got { color: var(--ok); }
+.tl-mk.decl, .tl-mk.got.late, .tl-mk.rem { color: var(--danger); }
+.tl-mk.due { color: var(--text); }
+.tl-mk.due.first, .tl-mk.can, .tl-mk.req { color: var(--muted); }
+.tl-legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 10px; }
+.tl-key { display: inline-block; width: 18px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+table.tl-stats { border-collapse: collapse; width: 100%; font-size: 13px; }
+table.tl-stats th, table.tl-stats td { border-bottom: 1px solid var(--line); padding: 5px 8px; text-align: left; white-space: nowrap; }
+table.tl-stats td:first-child { white-space: normal; }
+table.tl-rev th { cursor: pointer; user-select: none; }
+.tl-grade.gA, .tl-grade.gB { color: var(--ok); } .tl-grade.gC { color: var(--warn); } .tl-grade.gD, .tl-grade.gE { color: var(--danger); }
 .pv { position: sticky; top: 0; }
 dialog::backdrop { background: rgba(10,14,22,.45); }
 .dlg-head { padding: 16px 20px; border-bottom: 1px solid var(--line); font-weight: 650; font-size: 16px; }
@@ -247,6 +292,7 @@ body.sub #aQueue, body.sub #aCands { max-height: calc(100vh - 430px); min-height
       <span class="spacer"></span>
       <span class="muted" id="counts"></span>
       <button id="btnDecisions" class="hidden">Decisions</button>
+      <button id="btnTimeline" class="hidden">Timeline</button>
       <button id="btnSched" class="hidden">Automatic invitations</button>
       <button id="btnPending" class="hidden">Site notes to approve</button>
       <button id="btnCsv">Export CSV</button>
@@ -303,7 +349,7 @@ function setMode(m) {
   $("includeAllLabel").textContent = m === "editor" ? "Papers with any status" : "Past reviews too";
   $("scope").classList.toggle("hidden", m !== "reviewer");
   if (m !== "reviewer") $("siteStatus").classList.add("hidden");
-  if (m !== "editor") $("btnDecisions").classList.add("hidden");
+  if (m !== "editor") { $("btnDecisions").classList.add("hidden"); $("btnTimeline").classList.add("hidden"); }
   $("q").placeholder = m === "editor" ? "Search reviewer, paper, title…" : "Search paper, title, authors, editor…";
 }
 
@@ -327,17 +373,32 @@ function setBusy(on, msg) {
     if (NATIVE) native({ cmd: "busy", data: false });
   }
 }
+// The stored list on screen while the list is read again: the busy message of
+// the steps before (connecting, opening the workspace) stops covering it.
+function busyAside() {
+  if (!$("busy").open) return;
+  clearInterval(busyTimer);
+  $("busy").close();
+  if (NATIVE) native({ cmd: "busy", data: false });
+}
 $("busy").addEventListener("cancel", (e) => e.preventDefault());
 $("busy").addEventListener("keydown", (e) => { if (e.key === "Escape") e.preventDefault(); });
 window.addEventListener("beforeunload", (e) => { if (busyCount || (window.unsavedChanges && window.unsavedChanges())) e.preventDefault(); });
 
 // Requests the page makes by itself (no message): Docket answers one at a time,
 // so one that waits means Docket is busy, perhaps with its own background work.
-const QUIET = new Set(["ping", "page_seen", "automation_status", "progress"]);
-async function api(name, data = {}, busyMsg) {
+const QUIET = new Set(["ping", "page_seen", "automation_status", "progress", "timeline_log"]);
+// The list shown is the copy kept on this computer (Settings → Accounts & data):
+// when it was read, and whether reading it again failed.
+let storedAt = "", storedFailed = false;
+// What sends or changes something on a site: not while the list shown is the stored copy.
+const SENDS = new Set(["plan", "execute", "invite", "add_to_list", "site_send", "staff_send", "notes_send", "notes_run", "review_save",
+  "invitation_answer", "decision_save", "schedule_save", "schedule_run", "tag_save", "tag_delete", "delegate_change"]);
+async function api(name, data = {}, busyMsg, opts = {}) {
+  if (storedAt && !VIEW && SENDS.has(name)) throw new Error(`The list shown is the copy stored at ${storedAt}. Wait until Docket has read it again from ${siteName()}, then try again.`);
   if (busyMsg) setBusy(true, busyMsg);
   let late = false;
-  const slow = busyMsg || QUIET.has(name) ? null : setTimeout(() => { late = true; setBusy(true, "Docket is finishing a task (it may be its automatic invitations, site notes or checks)…"); }, 600);
+  const slow = busyMsg || opts.quiet || QUIET.has(name) ? null : setTimeout(() => { late = true; setBusy(true, "Docket is finishing a task (it may be its automatic invitations, site notes or checks)…"); }, 600);
   try {
     const r = await fetch("/api/" + name, { method: "POST", headers: { "Content-Type": "application/json", "X-Docket-Token": TOKEN }, body: JSON.stringify(data) });
     const j = await r.json();
@@ -713,7 +774,8 @@ $("btnPick").onclick = async () => {
 
 // When the list shown was read (set when it comes from another tab's reading).
 let asOf = "";
-const asOfNote = () => asOf ? ` · as read at ${asOf} (Refresh to update)` : "";
+const asOfNote = () => storedAt ? (storedFailed ? ` · copy stored at ${storedAt}: could not be read again` : ` · copy stored at ${storedAt}, reading ${siteName()} again…`)
+  : asOf ? ` · as read at ${asOf} (Refresh to update)` : "";
 
 // fromCache: the list already read, if it is the one asked for; refresh: also
 // read again the other sites of "All sites" (otherwise their last reading is kept).
@@ -722,8 +784,24 @@ async function load(fromCache, refresh) {
     const reviewer = S.role && S.role.kind === "reviewer";
     const include_all = $("includeAll").checked;
     const scope = reviewer ? scopeNow() : "journal";
+    // The toolbar of the role opened, even if this list cannot be read.
+    setMode(reviewer ? "reviewer" : "editor");
     $("scope").value = scope;
     const here = siteName();
+    // Nothing on screen yet: the stored copy at once, if there is one.
+    storedAt = ""; storedFailed = false;
+    if (fromCache !== true && S.keep_site_copy && !papers.length && !assignments.length) {
+      try {
+        const st = await api("stored_list", { include_all, scope }, null, { quiet: true });
+        if (st.stored) {
+          applyListing(st.listing);
+          storedAt = st.at; asOf = "";
+          showWarnings([]); showSites(st.listing);
+          show("vMain"); render();
+          busyAside();
+        }
+      } catch { /* none: read it as usual */ }
+    }
     // Nothing on screen yet: say the list is coming rather than look empty.
     if (!papers.length && !assignments.length) {
       $("tableWrap").innerHTML = `<div class="card muted">Reading the list from ${esc(here)}…</div>`;
@@ -732,12 +810,10 @@ async function load(fromCache, refresh) {
       show("vMain");
     }
     let j = fromCache === true ? await api("load", { include_all, scope, cached: true }) : null;
-    if (!j || !j.cached) j = await api("load", { include_all, scope, refresh: !!refresh }, reviewer ? `Reading your review requests from ${scope === "journal" ? (S.journal ? S.journal.name : here) : `every journal and conference of ${here}`}…` : `Reading your papers and reviews from ${here}…`);
+    if (!j || !j.cached) j = await api("load", { include_all, scope, refresh: !!refresh }, storedAt ? null : reviewer ? `Reading your review requests from ${scope === "journal" ? (S.journal ? S.journal.name : here) : `every journal and conference of ${here}`}…` : `Reading your papers and reviews from ${here}…`, { quiet: !!storedAt });
     asOf = j.cached ? j.as_of : "";
-    setMode(j.mode);
-    papers = j.papers || []; reviews = j.reviews || []; assignments = j.assignments || [];
-    folded = new Set(j.folded || []);
-    autoStatus.unthanked = j.unthanked || null;
+    storedAt = "";
+    applyListing(j);
     await loadSchedules();
     await loadMemos();
     for (const id of [...selected]) if (!reviews.some((r) => r.review_id === id)) selected.delete(id);
@@ -745,6 +821,15 @@ async function load(fromCache, refresh) {
     showSites(j);
     show("vMain"); render();
   } catch (e) {
+    // The stored copy stays, said to be one; nothing can be sent from it.
+    if (storedAt) {
+      storedFailed = true;
+      show("vMain"); render();
+      $("warnings").innerHTML = `<div>Could not read the list from ${esc(siteName())}: ${esc(e.message)}. Shown: the copy stored at ${esc(storedAt)}; nothing can be sent until the list is read again. <button id="btnRetry">Try again</button></div>`;
+      $("warnings").classList.remove("hidden");
+      $("btnRetry").onclick = () => { storedAt = ""; storedFailed = false; load(false, true); };
+      return;
+    }
     // Said in the table itself, so the list of before never passes for this one.
     assignments = []; papers = []; reviews = [];
     show("vMain");
@@ -755,6 +840,13 @@ async function load(fromCache, refresh) {
   }
 }
 
+// A list as Docket gives it (read now, or the stored copy).
+function applyListing(j) {
+  setMode(j.mode);
+  papers = j.papers || []; reviews = j.reviews || []; assignments = j.assignments || [];
+  folded = new Set(j.folded || []);
+  autoStatus.unthanked = j.unthanked || null;
+}
 const siteName = () => ((S.sites || []).find((x) => x.host === S.site) || {}).name || "PaperPlaza";
 function showWarnings(ws) {
   $("warnings").innerHTML = (ws || []).map((w) => `<div>${esc(w)}</div>`).join("");
@@ -992,6 +1084,7 @@ function render() {
   for (const b of document.querySelectorAll("tr.paper [data-decide]")) b.onclick = () => decisionWindow(b.dataset.decide);
   const ready = mode === "editor" ? papers.filter(decisionReady).length : 0;
   $("btnDecisions").classList.toggle("hidden", mode !== "editor" || !papers.length);
+  $("btnTimeline").classList.toggle("hidden", mode !== "editor" || !papers.length);
   $("btnDecisions").textContent = ready ? `Decisions (${ready} ready)` : "Decisions";
   for (const b of document.querySelectorAll("[data-refresh]")) b.onclick = () => refreshPaper(b.dataset.refresh);
   for (const b of document.querySelectorAll("[data-showall]")) b.onclick = () => { $("fState").value = "all"; render(); };
@@ -1102,6 +1195,7 @@ function inviteQueued(keys) {
   };
 }
 $("btnCal").onclick = () => calendarWindow();
+$("btnTimeline").onclick = () => timelineWindow();
 
 function updateBar() {
   $("bar").classList.toggle("show", mode === "editor" && selected.size + qSelected.size > 0);
@@ -1418,7 +1512,7 @@ async function execute(planId) {
 
 // ---------------------------------------------------- right-click menus
 const menu = $("menu");
-const viewerNote = () => S.viewer ? "Viewer mode: log in without viewer mode to make changes" : "";
+const viewerNote = () => S.viewer ? "Viewer mode: log in without viewer mode to make changes" : storedAt ? `The list shown is the copy stored at ${storedAt}: wait until it has been read again` : "";
 function openMenu(e, items) {
   e.preventDefault();
   menu.innerHTML = items.map((it, i) => it === "-" ? "<hr>"
@@ -1471,6 +1565,7 @@ function reviewMenu(e, rid) {
     ...memoItems(r),
     { label: `Send a reminder${many}…`, disabled: viewerNote() || (r && isOpen(r) ? "" : "Only for open reviews"), run: () => messageWindow(reminderFor([r])) },
     { label: "Read the review and its attachments", disabled: r && isDone(r) ? "" : "Not submitted yet", run: () => reviewsWindow([rid]) },
+    { label: `Past reviews by this reviewer${r && r.pin ? ` (${pastReviews(r).length}${$("includeAll").checked ? "" : " in open papers; tick “Papers with any status” for all"})` : ""}`, disabled: !r || !r.pin ? "No PIN shown" : pastReviews(r).length ? "" : "None in the list", run: () => reviewsWindow(pastReviews(r).map((x) => x.review_id)) },
     { label: "Review details", run: () => reviewDetails(rid) },
     { label: "Reviewer details…", disabled: r && r.pin ? "" : "No PIN shown", run: () => reviewerDetails(r.pin, r.reviewer) },
     memoAction(r),
@@ -1485,12 +1580,13 @@ function reviewMenu(e, rid) {
 function assignmentMenu(e, id) {
   const a = aFind(id);
   if (!a) return;
-  const canAnswer = a.other_actions.includes(`Confirm${a.review_id}`), canWrite = a.other_actions.includes(`Review${a.review_id}`);
+  const canAnswer = a.other_actions.includes(`Confirm${a.review_id}`), canWrite = a.other_actions.includes(`Review${a.review_id}`) || a.other_actions.includes(`ReviewPaper${a.review_id}`);
   openMenu(e, [
     ...(canAnswer ? [{ label: "Accept or decline…", disabled: viewerNote(), run: () => popOut("invite", { review: id }, `Review invitation — ${a.number}`, [900, 900], () => invitationForm(id)) }] : []),
     ...(canWrite ? [{ label: "Write the review…", run: () => popOut("write", { review: id }, `Review of ${a.number}`, [1100, 1000], () => writeForm(id)) }] : []),
+    ...(a.other_actions.includes(`Delegate${a.review_id}`) ? [{ label: "Delegate reviewer…", run: () => popOut("delegate", { review: id }, `Delegate reviewer — ${a.number}`, [900, 820], () => delegateForm(id)) }] : []),
     { label: "Open the paper (files)…", disabled: a.details_cmd ? "" : "No link to the files in the workspace", run: () => submissionFiles(id) },
-    { label: "Read the reviews", disabled: a.can_inspect ? "" : "Available once your review is submitted", run: () => popOut("inspect", { review: id }, `Reviews of ${a.number}`, [960, 980], () => inspect(id)) },
+    { label: "Read the reviews", disabled: a.can_inspect ? "" : a.venue ? "For conferences, PaperPlaza shows the other reviews in your review once the decision is sent" : "Available once your review is submitted", run: () => popOut("inspect", { review: id }, `Reviews of ${a.number}`, [960, 980], () => inspect(id)) },
     { label: "History of this paper…", disabled: a.venue ? "Not available for conferences yet" : "", run: () => popOut("myhistory", { review: id }, `History of ${a.number}`, [1000, 1000], () => myHistory(id)) },
     { label: "Details and status", run: () => assignmentDetails(id) },
     { label: `E-mail ${a.requested_by}`, disabled: a.requester_email ? "" : "No e-mail address shown", run: () => {
@@ -1499,9 +1595,22 @@ function assignmentMenu(e, id) {
   ]);
 }
 
+// A reviewer's other submitted reviews among the papers in the list: this
+// paper's earlier versions first, then the other papers, newest first.
+function pastReviews(r) {
+  const num = (x) => Number(String(x.paper_id).replace(/\D/g, "")) || 0;
+  return reviews.filter((x) => x.pin && x.pin === r.pin && x.review_id !== r.review_id && isDone(x))
+    .sort((a, b) => (a.paper_id === r.paper_id ? 0 : 1) - (b.paper_id === r.paper_id ? 0 : 1) || num(b) - num(a) || roundOrder(a) - roundOrder(b));
+}
+function reviewsTitle(rs) {
+  if (!rs.length) return "Reviews";
+  if (rs.length === 1) return `Review by ${rs[0].reviewer}`;
+  if (rs.every((x) => x.pin && x.pin === rs[0].pin) && rs.some((x) => x.paper_id !== rs[0].paper_id || x.version !== rs[0].version || x.from_submission !== rs[0].from_submission)) return `${rs.length} reviews by ${rs[0].reviewer}`;
+  return `${rs.length} reviews — ${rs[0].paper_id}`;
+}
 function reviewsWindow(ids) {
-  const r = reviews.find((x) => x.review_id === ids[0]);
-  popOut("reviews", { ids: ids.join(",") }, ids.length === 1 && r ? `Review by ${r.reviewer}` : `${ids.length} reviews — ${r ? r.paper_id : ""}`, [960, 980], () => readReviews(ids));
+  const rs = ids.map((id) => reviews.find((x) => x.review_id === id)).filter(Boolean);
+  popOut("reviews", { ids: ids.join(",") }, reviewsTitle(rs), [960, 980], () => readReviews(ids));
 }
 function pickerWindow(pid) {
   const p = papers.find((x) => x.id === pid);
@@ -1662,8 +1771,8 @@ const longText = (t) => `<div class="qa"><div class="a">${esc(t)}</div></div>`;
 async function readReviews(ids) {
   const rs = ids.map((id) => reviews.find((r) => r.review_id === id)).filter(Boolean);
   if (!rs.length) return;
-  const title = rs.length === 1 ? `Review by ${rs[0].reviewer}` : `${rs.length} reviews — ${rs[0].paper_id}`;
-  openDialog(title, `<div id="rvList"></div><div id="rvMsg" class="muted small">Reading from PaperPlaza…</div>`, `<button class="primary" id="dClose">Close</button>`);
+  const manyPapers = rs.some((x) => x.paper_id !== rs[0].paper_id);
+  openDialog(reviewsTitle(rs), `<div id="rvList"></div><div id="rvMsg" class="muted small">Reading from PaperPlaza…</div>`, `<button class="primary" id="dClose">Close</button>`);
   closeOnly();
   for (const r of rs) {
     let body, files = [];
@@ -1671,9 +1780,13 @@ async function readReviews(ids) {
       const j = await api("review_text", { review_id: r.review_id });
       body = j.review.answers.length ? j.review.answers.map((a) => `<div class="qa"><div class="q">${esc(a.question)}</div><div class="a">${esc(a.answer)}</div></div>`).join("") : `<div class="muted small">The form is empty.</div>`;
       files = j.review.attachments || [];
+      // How much was written: a first hint of how thorough the review is.
+      const words = j.review.answers.reduce((n, a) => n + (String(a.answer).match(/\S+/g) || []).length, 0);
+      body = `<div class="muted small">${words} word${words === 1 ? "" : "s"} in the form${files.length ? ` · ${files.length} attachment${files.length === 1 ? "" : "s"}` : ""}</div>` + body;
     } catch (e) { body = `<div class="err small">${esc(e.message)}</div>`; }
     if (!$("rvList")) return;
-    $("rvList").insertAdjacentHTML("beforeend", `<div class="item" id="rv${esc(r.review_id)}"><div><strong>${esc(r.reviewer)}</strong> <span class="muted small">(${esc(r.pin)}) · review ${esc(r.review_id)} · reviewer ${esc(r.reviewer_no)} · ${esc(roundOf(r).toLowerCase())} · ${esc(r.status_raw)}</span></div>${files.length ? fileButtons(files) : ""}${body}</div>`);
+    const p = manyPapers ? papers.find((x) => x.id === r.paper_id) : null;
+    $("rvList").insertAdjacentHTML("beforeend", `<div class="item" id="rv${esc(r.review_id)}">${manyPapers ? `<div class="small"><strong>${esc(p ? p.number : r.paper_id)}</strong> ${esc(r.paper_title || (p ? p.title : ""))}</div>` : ""}<div><strong>${esc(r.reviewer)}</strong> <span class="muted small">(${esc(r.pin)}) · review ${esc(r.review_id)} · reviewer ${esc(r.reviewer_no)} · ${esc(roundOf(r).toLowerCase())} · ${esc(r.status_raw)}</span></div>${files.length ? fileButtons(files) : ""}${body}</div>`);
     wireFiles($("rv" + r.review_id), files, { kind: "review", review_id: r.review_id });
   }
   if ($("rvMsg")) $("rvMsg").remove();
@@ -1703,20 +1816,24 @@ async function invitationForm(id) {
   try { inv = (await api("invitation", aReq(a), "Opening the invitation on PaperPlaza…")).invitation; } catch (e) { return say(e.message); }
   openDialog(`Review invitation — ${venueOf(a)} ${inv.number || a.number}`, kv([
     ["Title", esc(inv.title)], ["Authors", esc(inv.authors)], ["Under review as", esc(inv.kind)],
-    ["Requested by", esc(inv.requested_by)], ["Review deadline", `<strong>${esc(inv.deadline)}</strong>`],
+    ["Requested by", esc(inv.requested_by)], ["Requested on", esc(inv.requested_on)], ["Review deadline", `<strong>${esc(inv.deadline)}</strong>`],
     ["Keywords", esc(inv.keywords)], ["Abstract", `<div style="white-space:pre-wrap">${esc(inv.abstract_text)}</div>`],
   ]) + `${inv.manuscript_cmd ? `<div class="files"><button id="ivMs">Open the manuscript (PDF)</button></div>` : ""}
     <label for="ivNote">Cover note <span class="muted small">(optional; if you decline, PaperPlaza suggests naming someone competent who is willing to review)</span></label>
-    <textarea id="ivNote" rows="5"></textarea><div class="err" id="dErr"></div>`,
+    <textarea id="ivNote" rows="5"></textarea>
+    ${inv.agreement ? `<label class="inline" style="margin-top:8px"><input type="checkbox" id="ivAgree"> ${esc(inv.agreement)} <span class="err" title="Required to accept">*</span></label>` : ""}
+    <div class="err" id="dErr"></div>`,
     `<button id="dClose">Close</button><button id="ivNo">Decline…</button><button class="primary" id="ivYes">Accept…</button>`);
   closeOnly();
   if ($("ivMs")) $("ivMs").onclick = () => openFile({ kind: "invitation", ...aReq(a) }, "the manuscript");
   const answer = async (accept) => {
     $("dErr").textContent = "";
-    const sure = await ask(`${accept ? "Accept" : "Decline"} to review ${inv.number || a.number}${accept ? ` by ${inv.deadline}` : ""}? PaperPlaza sends your answer to ${a.requested_by} and a copy to you.`, accept ? "Accept" : "Decline");
+    const agreed = !!($("ivAgree") && $("ivAgree").checked);
+    if (accept && inv.agreement && !agreed) { $("dErr").textContent = "To accept, tick the confidentiality agreement."; return; }
+    const sure = await ask(`${accept ? "Accept" : "Decline"} to review ${inv.number || a.number}${accept ? ` by ${inv.deadline}` : ""}? ${a.venue ? `The site records your answer for ${a.venue}.` : `PaperPlaza sends your answer to ${a.requested_by} and a copy to you.`}`, accept ? "Accept" : "Decline");
     if (!sure) return;
     try {
-      await api("invitation_answer", { ...aReq(a), accept, note: $("ivNote").value }, accept ? "Accepting on PaperPlaza…" : "Declining on PaperPlaza…");
+      await api("invitation_answer", { ...aReq(a), accept, note: $("ivNote").value, agreed }, accept ? "Accepting on PaperPlaza…" : "Declining on PaperPlaza…");
       tell("reload", {});
       if (!VIEW) load();
       $("dlgBody").innerHTML = `<p>${accept ? "Accepted" : "Declined"}: PaperPlaza now shows review ${esc(a.review_id)} as ${accept ? "confirmed" : "declined"}.</p>`;
@@ -1726,6 +1843,60 @@ async function invitationForm(id) {
   };
   $("ivYes").onclick = () => answer(true);
   $("ivNo").onclick = () => answer(false);
+}
+
+// Conferences: a delegate reviewer for one of your reviews (PaperCept's
+// "Manage Review Delegate Assignment" page). Docket finds the person, checks
+// the PIN, saves or removes the delegate; the invitation is sent on the site.
+async function delegateForm(id) {
+  const a = aFind(id);
+  if (!a) return say("This review is not in the list; reload it in the main window.");
+  let d;
+  try { d = (await api("delegate", aReq(a), "Opening the delegate page on PaperCept…")).delegate; } catch (e) { return say(e.message); }
+  openDialog(`Delegate reviewer — ${venueOf(a)} ${a.number}`, `<div class="note small">${esc(a.title)}</div><div id="dgBody"></div><div class="err" id="dErr"></div>`, `<button class="primary" id="dClose">Close</button>`);
+  dlg.classList.add("wide");
+  closeOnly();
+  let looked = "";
+  const run = async (name, data, msg) => {
+    $("dErr").textContent = "";
+    try { d = (await api(name, { ...aReq(a), ...data }, msg)).delegate; draw(); } catch (e) { $("dErr").textContent = e.message; }
+  };
+  const check = (pin) => run("delegate", { action: "check", pin }, "Checking the PIN on PaperCept…");
+  function draw() {
+    const viewer = viewerNote();
+    const said = d.message ? `<div class="note small">${esc(d.message)}</div>` : "";
+    if (d.pin) {
+      $("dgBody").innerHTML = said + `<div class="card"><div><strong>Delegate:</strong> ${esc(d.who)} <span class="muted small">(PIN ${esc(d.pin)})</span></div>
+        <div class="small">${esc(d.history)}</div>
+        ${d.can_invite ? `<div class="note small">They have not been invited yet. Send the invitation on PaperCept: your ${esc(venueOf(a))} workspace → <em>Delegate</em> on this review → <em>Compose and send an invitation email to the delegate reviewer</em> → <em>Send</em>.</div>` : ""}
+        <div class="row" style="margin-top:6px"><button id="dgDel" ${d.can_delete && !viewer ? "" : "disabled"} title="${esc(viewer)}">Remove the delegate…</button></div></div>`;
+      if ($("dgDel")) $("dgDel").onclick = async () => {
+        const invited = d.history && !/not yet invited/i.test(d.history);
+        if (!(await ask(`Remove ${d.who} as the delegate of your review of ${a.number}?${invited ? `\n\nPaperCept says: ${d.history}.` : ""}`, "Remove"))) return;
+        run("delegate_change", { action: "delete" }, "Removing the delegate on PaperCept…");
+      };
+      return;
+    }
+    $("dgBody").innerHTML = said + `<div class="muted small">${esc(d.history || "No delegate reviewer assigned")}.</div>
+      <h4 style="margin:14px 0 4px">Find the delegate</h4>
+      <div class="row"><input type="search" id="dgName" placeholder="Surname, or part of it" value="${esc(looked)}" style="width:260px"><button id="dgLook">Look up</button></div>
+      ${d.results.length ? `<div style="max-height:300px; overflow:auto; margin:6px 0">${d.results.map((r) => `<div class="li"><button class="link" data-dpin="${esc(r.pin)}" title="Check this PIN">${esc(r.pin)}</button> ${esc(r.name)} <span class="muted small">${esc(r.about)}</span></div>`).join("")}</div>`
+        : looked ? `<div class="muted small">No one found for “${esc(looked)}”.</div>` : ""}
+      <div class="row" style="margin-top:8px"><label class="inline">PIN <input type="text" class="num" id="dgPin" inputmode="numeric" value="${esc(d.checked_pin)}"></label><button id="dgCheck">Check</button>
+        <span class="small">${d.checked_pin && d.checked ? esc(d.checked) : ""}</span></div>
+      <div class="row"><button class="primary" id="dgSave" ${d.checked && d.checked_pin && !viewer && d.can_save ? "" : "disabled"} title="${esc(viewer || (d.checked ? "" : "Check a PIN first"))}">Save as delegate…</button></div>
+      <div class="muted small">Saving records the delegate on PaperCept; nothing is sent to them until the invitation is sent. If the person has no PIN, create it on PaperCept (Docket never creates PINs).</div>`;
+    $("dgLook").onclick = () => { looked = $("dgName").value.trim(); run("delegate", { action: "lookup", name: looked }, "Looking up on PaperCept…"); };
+    $("dgName").onkeydown = (e) => { if (e.key === "Enter") $("dgLook").click(); };
+    $("dgCheck").onclick = () => check($("dgPin").value.trim());
+    $("dgPin").onkeydown = (e) => { if (e.key === "Enter") $("dgCheck").click(); };
+    for (const b of document.querySelectorAll("[data-dpin]")) b.onclick = () => check(b.dataset.dpin);
+    $("dgSave").onclick = async () => {
+      if (!(await ask(`Save ${d.checked} (PIN ${d.checked_pin}) as the delegate of your review of ${a.number}?\n\nNothing is sent to them yet: the invitation is sent afterwards, on PaperCept.`, "Save"))) return;
+      run("delegate_change", { action: "save", pin: d.checked_pin }, "Saving the delegate on PaperCept…");
+    };
+  }
+  draw();
 }
 
 // The review form, read from PaperPlaza (each journal and conference has its
@@ -2163,17 +2334,18 @@ function schedList(report) {
   wireCards();
 }
 
-async function autoForm(pid) {
+async function autoForm(pid, opts = {}) {
   const p = papers.find((x) => x.id === pid);
   if (!p) return say(`Paper ${pid} is not loaded; reload the list in the main window.`);
   const ex = schedules.find((s) => s.journal === S.journal.code && s.paper_id === pid && s.state !== "done");
   // Starting values of a new schedule (Settings → Invitations).
   const D = { needed: 2, at_once: 3, no_answer_days: 7, attach: false, copy: false, ...(prefs().invite_defaults || {}) };
-  let cands, info, total = 0, matching = 0, track = {};
+  let cands, info, total = 0, matching = 0, track = {}, storedCands = "";
   try {
-    const j = await api("candidates", { paper_id: pid }, "Reading the paper and your Reviewers list from PaperPlaza (large page, this can take a while)…");
+    const j = await api("candidates", { paper_id: pid, refresh: !!opts.refresh }, "Reading the paper and your Reviewers list from PaperPlaza (large page, this can take a while)…");
     ({ candidates: cands, paper: info, total, matching } = j);
     track = j.track || {};
+    storedCands = j.stored_at || "";
   } catch (e) { say(e.message); return; }
   const version = p.number.split(".").pop();
   const onPaper = new Map(reviews.filter((r) => r.paper_id === pid && !r.from_submission && r.version === version).map((r) => [r.pin, r.state]));
@@ -2219,6 +2391,7 @@ async function autoForm(pid) {
       <div>${past.length ? `<div style="margin-bottom:12px"><label>Reviewers of earlier versions <span class="muted small">(${past.length})</span>
           <button class="link small" id="aPastAll"></button></label><div class="list" id="aPast" style="max-height:220px"></div></div>` : ""}
         <label>Recommended reviewers <span class="muted small" id="aCount"></span></label>
+        ${storedCands ? `<div class="note small">Your Reviewers list as read at ${esc(storedCands)} (kept on this computer for 7 days). Who is available may have changed since. <button class="link small" id="aReread">Read it again</button></div>` : ""}
         <div class="small muted" style="margin-bottom:6px">Paper keywords: ${esc((info.keywords || []).join("; ") || "none found")}.
           Score: shared keywords (rare ones count more) and shared words with the title${info.abstract_text ? " and abstract" : ""}. Conflicts of interest are listed last.</div>
         <div class="row" style="margin:0 0 6px; flex-wrap:nowrap">
@@ -2370,6 +2543,7 @@ async function autoForm(pid) {
   }
   let timer;
   $("aSearch").oninput = $("aMinPin").oninput = () => { clearTimeout(timer); timer = setTimeout(query, 250); };
+  if ($("aReread")) $("aReread").onclick = () => autoForm(pid, { refresh: true });
   $("aTitle").onchange = query;
   $("aDbGo").onclick = async () => {
     $("dErr").textContent = "";
@@ -2706,7 +2880,13 @@ async function settingsForm(tab, msg) {
       <label class="inline"><input type="checkbox" id="aViewer" ${ck(c.viewer)}> Viewer mode at login (look only: nothing is sent)</label>
       <h3>Settings</h3>
       <div class="row"><button id="aExport">Export settings…</button><button id="aImport">Import settings…</button><button id="aFolder">Open the settings folder</button></div>
-      <div class="muted small">${esc(c.folder)}</div>`,
+      <div class="muted small">${esc(c.folder)}</div>
+      <h3>Stored site data</h3>
+      <label class="inline"><input type="checkbox" id="aCache" ${ck(c.keep_site_copy)}> Keep a copy of the sites' lists on this computer</label>
+      <div class="muted small">When you open a journal, its last list shows at once while Docket reads it again; nothing can be sent until that is done.
+        Reviewers lists and reviewers looked up by PIN are reused for 7 days (<em>Read it again</em> reads them anew), abstracts until they change.
+        Review texts and files are never kept. Kept in the settings folder (<code>site-cache</code>), not in a settings export. Turning this off deletes the copy.</div>
+      <div class="row"><button id="aForget" ${c.site_copy_bytes ? "" : "disabled"}>Forget the stored copy</button><span class="muted small" id="aCacheSize">${c.site_copy_bytes ? `${(c.site_copy_bytes / 1048576).toFixed(1)} MB stored` : "Nothing stored"}</span></div>`,
     activity: `<div class="row"><select id="vKind" style="width:auto"><option value="">Everything</option><option value="invitation">Invitations</option><option value="cancellation">Cancellations</option>
         <option value="thanks">Thank-you notes</option><option value="confirmation">Confirmation requests</option><option value="reminder">Reminders</option><option value="problem">Problems</option></select>
         <input type="search" id="vQ" placeholder="Search paper, reviewer, text…" style="width:260px"><span class="spacer"></span><span class="muted small" id="vCount"></span><button id="vCsv">Export CSV</button></div>
@@ -2733,7 +2913,7 @@ async function settingsForm(tab, msg) {
       automation: { paused: $("sPaused").checked, every_minutes: num("sEvery"), hours: $("sHours").checked ? [num("sFrom"), num("sTo")] : null, weekdays_only: $("sWeek").checked },
       invite_defaults: { needed: num("iNeeded"), at_once: num("iAtOnce"), no_answer_days: $("iNoAns").checked ? num("iDays") : 0, attach: $("iAttach").checked, copy: $("iCopy").checked },
       message_defaults: { cc: $("mCc").value.trim(), copy_me: $("mCopy").checked, do_not_archive: $("mNoArch").checked, my_eyes_only: $("mEyes").checked, calendar: $("mCalSet").checked },
-      auto_login: $("aAuto").checked, viewer: $("aViewer").checked,
+      auto_login: $("aAuto").checked, viewer: $("aViewer").checked, keep_site_copy: $("aCache").checked,
     },
     login: $("sLogin").checked,
     notes: { thanks: { accept: { on: $("tAcc").checked }, review: { on: $("tRev").checked }, copy_me: $("tCopy").checked, ask: $("tAsk").checked,
@@ -2824,6 +3004,9 @@ async function settingsForm(tab, msg) {
   // In the app, importing happens in the main window (it logs out).
   $("aImport").onclick = () => leave(() => { if (VIEW) { native({ cmd: "command", data: "settings-import" }); native({ cmd: "close" }); } else importSettings(); });
   $("aFolder").onclick = () => api("reveal_settings").catch((e) => { $("dErr").textContent = e.message; });
+  $("aForget").onclick = async () => {
+    try { await api("site_copy_forget"); $("aCacheSize").textContent = "Nothing stored"; $("aForget").disabled = true; } catch (e) { $("dErr").textContent = e.message; }
+  };
   if (n.no_journal && editor && !msg) $("sMsg").textContent = `Site notes are on but for no journal: they will be turned on for ${S.journal.name} when you save.`;
   if ($("sLogin").checked && !c.auto_login) $("sMsg").textContent = "Open at login is on, but automatic login is off (Accounts & data): Docket will wait for you to log in.";
 
@@ -2919,6 +3102,7 @@ function menuCommand(action, arg) {
     csv: () => $("btnCsv").click(),
     templates: () => templatesForm(),
     calendar: () => calendarWindow(),
+    timeline: () => (mode === "editor" && papers.length ? timelineWindow() : say("Open the Associate Editor role of a journal and load its list first.")),
     message: () => editorOnly() || messageWindow(),
     extend: () => editorOnly() || extendForm(),
     cancel: () => editorOnly() || cancelForm(),
@@ -3064,6 +3248,297 @@ async function wireIcs() {
 
 // ---- A: the calendar window
 let calRedraw = null;
+// ---- Timeline: each paper from submission to its decision, its reviewers,
+// statistics, and the reviewers' timeliness. Built from the papers and
+// reviews loaded, what Docket remembers of each review, and the papers' Log
+// pages (read once, then kept on this computer).
+function timelineWindow() { popOut("timeline", {}, "Timeline", [1440, 900], () => timelineForm()); }
+const TL_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+// "December 8, 2026" (PaperPlaza) or "2026-12-08" → "2026-12-08".
+function isoOf(s) {
+  if (!s) return "";
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = /([A-Za-z]+)\.? (\d{1,2}), (\d{4})/.exec(s);
+  const i = m ? TL_MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) : -1;
+  return i < 0 ? "" : `${m[3]}-${String(i + 1).padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+}
+const tlDay = (iso) => Math.round(Date.parse(iso + "T12:00:00Z") / 864e5);
+const tlDays = (a, b) => (a && b ? tlDay(b) - tlDay(a) : null);
+const tlOpen = (state) => !/^(cancel|received|declin|submitted)/i.test(state || "");
+const tlMin = (xs) => xs.filter(Boolean).sort()[0] || "";
+const tlMax = (xs) => xs.filter(Boolean).sort().slice(-1)[0] || "";
+function tlQuart(xs) {
+  const v = xs.filter((x) => x !== null && x !== undefined).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const q = (f) => { const i = (v.length - 1) * f, lo = Math.floor(i); return v[lo] + (v[Math.ceil(i)] - v[lo]) * (i - lo); };
+  return { n: v.length, med: q(0.5), q1: q(0.25), q3: q(0.75) };
+}
+
+// One paper: its versions, the phases of each, and a lane per review. The
+// paper's Log gives exact dates (versions, decisions, reviews received, the
+// final manuscript, forwarding to the publisher); without it, the dates seen
+// in the review list are used.
+function tlPaper(p, T, logs, now) {
+  const ev = logs[p.id] || [];
+  const first = (k, id) => (ev.find((e) => e.kind === k && (!id || e.review_id === id)) || {}).date || "";
+  const statusOn = (re) => (ev.find((e) => e.kind === "status" && re.test(e.text)) || {}).date || "";
+  const rs = reviews.filter((r) => r.paper_id === p.id && !r.from_submission);
+  const lanes = rs.map((r) => {
+    const s = T.seen[r.review_id] || {}, st = (r.state || "").toLowerCase();
+    const req = first("requested", r.review_id) || s.requested || (st.startsWith("request") ? r.state_date : "") || "";
+    const acc = first("accepted", r.review_id) || (s.answer === "accepted" ? s.answered : "") || s.confirmed || (st.startsWith("confirm") ? r.state_date : "") || "";
+    const dec = first("declined", r.review_id) || (st.startsWith("declin") ? r.state_date || "" : "");
+    const got = first("received", r.review_id) || (/^(received|submitted)/.test(st) ? r.state_date || "" : "");
+    const can = st.startsWith("cancel") ? first("canceled", r.review_id) || r.state_date || "" : "";
+    const of = (k) => ev.filter((e) => e.kind === k && e.review_id === r.review_id).map((e) => e.date);
+    return { r, v: r.version || "1", req, acc, dec, got, can, due: r.due || s.due || "", firstDue: s.first_due || "", rem: of("reminder"), conf: of("confirm"), open: tlOpen(r.state), end: got || dec || can || now };
+  });
+  const decisions = ev.filter((e) => e.kind === "decision").map((e) => ({ date: e.date, text: e.text }));
+  const forwarded = statusOn(/^Forwarded to publisher/i);
+  const finalMs = first("final") || statusOn(/^Final MS received/i);
+  const start = first("submitted") || statusOn(/^Received/i) || isoOf(p.received) || tlMin(lanes.map((l) => l.req));
+  if (!start) return null;
+  // Versions: from the Log (exact dates), else those of the reviews.
+  const logV = new Map(ev.filter((e) => e.kind === "version").map((e) => [e.text, e.date]));
+  let versions = [...new Set([...logV.keys(), ...lanes.map((l) => l.v)])].sort((a, b) => +a - +b);
+  if (!versions.length) versions.push(String(p.number).split(".").pop() || "1");
+  const vDate = (v, i) => (i === 0 ? start : logV.get(v) || tlMin(lanes.filter((l) => l.v === v).map((l) => l.req)) || tlMin(lanes.filter((l) => l.v === v).flatMap((l) => [l.acc, l.dec, l.got, l.can])));
+  // A later version with no date at all is drawn with the version before it.
+  const dated = versions.filter((v, i) => vDate(v, i));
+  for (const l of lanes) if (!dated.includes(l.v)) l.v = dated.filter((v) => +v < +l.v).slice(-1)[0] || dated[0];
+  versions = dated;
+  const vStart = versions.map((v, i) => vDate(v, i));
+  const lastDecision = decisions.length ? decisions[decisions.length - 1] : null;
+  const accepted = lastDecision && /^accept/i.test(lastDecision.text);
+  const fallbackDecision = decisions.length ? "" : isoOf(p.latest_decision);
+  const open = !!p.next_due || lanes.some((l) => l.open);
+  const end = forwarded || (open || accepted ? now : (lastDecision || {}).date || fallbackDecision || now);
+  // Every review known, from the list and from the Log (earlier versions'
+  // reviews are often only in the Log), each in its version.
+  const facts = new Map(lanes.map((l) => [l.r.review_id, { req: l.req, acc: l.acc, dec: l.dec, got: l.got, can: l.can, v: l.v }]));
+  const field = { requested: "req", accepted: "acc", declined: "dec", received: "got", canceled: "can" };
+  for (const e of ev) {
+    const k = field[e.kind];
+    if (!k || !e.review_id) continue;
+    const f = facts.get(e.review_id) || {};
+    if (!f[k]) f[k] = e.date;
+    facts.set(e.review_id, f);
+  }
+  for (const f of facts.values()) if (!f.v) f.v = versions.filter((v, i) => vStart[i] <= (f.req || f.acc || f.got || "")).slice(-1)[0] || versions[0];
+  const segs = [], stats = [];
+  const cut = (a, b) => (a && b && a < b ? [a, b] : null);
+  versions.forEach((v, i) => {
+    const L = [...facts.values()].filter((f) => f.v === v), last = i === versions.length - 1;
+    const s0 = vStart[i], vEnd = last ? end : vStart[i + 1];
+    const dv = decisions.filter((d) => d.date >= s0 && d.date <= vEnd).slice(-1)[0];
+    const stop = dv ? dv.date : vEnd;
+    const accs = L.map((l) => l.acc || l.got).filter(Boolean).sort();
+    const found = accs.length ? accs[Math.min(1, accs.length - 1)] : "";
+    const doing = L.filter((l) => (l.acc || l.got) && !l.can);
+    const lastIn = doing.length && doing.every((l) => l.got) ? tlMax(doing.map((l) => l.got)) : "";
+    const add = (k, r, extra = {}) => { if (r) segs.push({ k, a: r[0], b: r[1], v, ...extra }); };
+    if (!L.some((f) => f.req || f.acc || f.got) && dv) add("check", cut(s0, stop));
+    else {
+      add("finding", cut(s0, found || stop));
+      if (found) add("review", cut(found, lastIn || stop));
+      if (lastIn) add(dv || last ? "deciding" : "between", cut(lastIn, stop));
+    }
+    if (dv && !last) add("authors", cut(dv.date, vEnd));
+    if (dv && last && /^accept/i.test(dv.text)) add("production", cut(dv.date, forwarded || now));
+    stats.push({ v, finding: found ? tlDays(s0, found) : null, review: found && lastIn ? tlDays(found, lastIn) : null,
+                 deciding: dv && lastIn ? tlDays(lastIn, dv.date) : null, authors: dv && !last ? tlDays(dv.date, vEnd) : null, requests: L.filter((f) => f.req).length });
+  });
+  return { p, start, decisions, fallbackDecision, accepted, forwarded, finalMs, open, end, lanes, versions, vStart, segs, stats, hasLog: !!logs[p.id] };
+}
+
+const TL_PHASES = { check: "Before review (no reviewer asked)", finding: "Finding reviewers", review: "Under review", deciding: "Waiting for the decision",
+  authors: "With the authors (revision)", production: "Accepted: final files, to the publisher", between: "Decision and revision (dates not known)" };
+
+async function timelineForm() {
+  let T;
+  try { T = await api("timeline", {}, "Opening the timeline…"); } catch (e) { return say(e.message); }
+  const logs = T.logs || {};
+  const expanded = new Set();
+  let tab = "papers", stop = false, sortKey = "requests", sortDir = -1;
+  openDialog("Timeline", `
+    <div class="tabs"><button data-tl-tab="papers">Papers</button><button data-tl-tab="stats">Statistics</button><button data-tl-tab="reviewers">Reviewers</button>
+      <span class="spacer"></span><span id="tlRead" class="small muted" style="align-self:center"></span><button id="tlStop" class="hidden link small">Stop</button></div>
+    <div class="row small" id="tlFilters" style="margin:4px 0 8px; gap:12px">
+      <label class="inline">Show <select id="tlShow"><option value="all">All papers</option><option value="open">Open</option><option value="done">Decided</option></select></label>
+      <label class="inline">Period <select id="tlSpan"><option value="0">Everything</option><option value="365">Last 12 months</option><option value="730">Last 2 years</option><option value="1095">Last 3 years</option></select></label>
+      <button id="tlExpand" class="link small">Show every reviewer</button>
+      <input type="text" id="tlQ" placeholder="Search reviewer…" class="hidden" style="width:220px">
+    </div>
+    <div id="tlBody" class="tl-body"></div>`, `<button id="dClose">Close</button>`);
+  dlg.classList.add("wide", "tlw");
+  closeOnly();
+  dlg.addEventListener("close", () => { stop = true; }, { once: true });
+  const now = today();
+  const span = () => +$("tlSpan").value;
+  const model = () => {
+    const from = span() ? isoOfDayN(tlDay(now) - span()) : "";
+    return papers.map((p) => tlPaper(p, T, logs, now)).filter(Boolean)
+      .filter((m) => ($("tlShow").value === "open" ? m.open : $("tlShow").value === "done" ? !m.open : true))
+      .filter((m) => !from || m.end >= from)
+      .sort((a, b) => (a.start < b.start ? 1 : a.start > b.start ? -1 : 0));
+  };
+  const isoOfDayN = (n) => new Date(n * 864e5).toISOString().slice(0, 10);
+  const draw = () => {
+    for (const b of document.querySelectorAll("[data-tl-tab]")) b.classList.toggle("on", b.dataset.tlTab === tab);
+    $("tlShow").parentElement.classList.toggle("hidden", tab === "reviewers");
+    $("tlSpan").parentElement.classList.toggle("hidden", tab === "reviewers");
+    $("tlExpand").classList.toggle("hidden", tab !== "papers");
+    $("tlQ").classList.toggle("hidden", tab !== "reviewers");
+    const ms = model();
+    if (tab === "papers") drawPapers(ms);
+    else if (tab === "stats") drawStats(ms);
+    else drawReviewers();
+  };
+  const drawPapers = (ms) => {
+    if (!ms.length) { $("tlBody").innerHTML = `<div class="card muted">No paper to show. Load the list in the main window (tick “Papers with any status” for past papers).</div>`; return; }
+    const d0 = span() ? tlDay(now) - span() : tlDay(tlMin(ms.map((m) => m.start))) - 3;
+    const d1 = tlDay(now) + 7;
+    const W = Math.max(500, $("tlBody").clientWidth - 260);
+    const px = W / (d1 - d0);
+    const x = (iso) => Math.max(0, Math.min(W, (tlDay(iso) - d0) * px));
+    const seg = (cls, a, b, title) => `<span class="tl-seg ${cls}" style="left:${x(a).toFixed(1)}px;width:${Math.max(2, x(b) - x(a)).toFixed(1)}px" title="${esc(title)}"></span>`;
+    const mk = (cls, at, sym, title) => (at && tlDay(at) >= d0 ? `<span class="tl-mk ${cls}" style="left:${x(at).toFixed(1)}px" title="${esc(title)}">${sym}</span>` : "");
+    const range = (a, b) => `${fmt(a)} – ${fmt(b)} (${tlDays(a, b)} days)`;
+    // Months (or quarters, when narrow) along the top and as faint lines.
+    let ticks = "", grid = "";
+    const step = px * 30 < 34 ? 3 : 1;
+    for (let d = new Date(isoOfDayN(d0).slice(0, 7) + "-01T12:00:00Z"); tlDay(d.toISOString().slice(0, 10)) <= d1; d.setUTCMonth(d.getUTCMonth() + step)) {
+      const iso = d.toISOString().slice(0, 10);
+      if (tlDay(iso) < d0) continue;
+      const jan = d.getUTCMonth() === 0;
+      ticks += `<span class="tl-tick" style="left:${x(iso)}px">${jan ? `<strong>${d.getUTCFullYear()}</strong>` : d.toLocaleDateString(undefined, { month: "short", timeZone: "UTC" })}</span>`;
+      grid += `<span class="tl-grid${jan ? " year" : ""}" style="left:${x(iso)}px"></span>`;
+    }
+    grid += `<span class="tl-grid today" style="left:${x(now)}px" title="Today"></span>`;
+    const rows = ms.map((m) => {
+      const id = m.p.id, open = expanded.has(id);
+      const status = m.p.status;
+      let h = `<div class="tl-row tl-paper" data-tl-paper="${esc(id)}"><div class="tl-lab" title="${esc(m.p.title)}">${open ? "▾" : "▸"} <strong>${esc(m.p.number)}</strong> <span class="muted">${esc(status || "")}</span></div><div class="tl-chart">`;
+      for (const s of m.segs) h += seg(s.k, s.a, s.b, `${TL_PHASES[s.k]}${m.versions.length > 1 ? ` (version ${s.v})` : ""}: ${range(s.a, s.b)}`);
+      h += mk("sub", m.start, "◀", `Submitted ${fmt(m.start)}`);
+      m.versions.forEach((v, i) => { if (i) h += mk("ver", m.vStart[i], `v${esc(v)}`, `Version ${v}: ${m.hasLog ? "submitted" : "first request"} ${fmt(m.vStart[i])}`); });
+      for (const d of m.decisions) h += mk("dec", d.date, "⚑", `Decision ${fmt(d.date)}: ${d.text} · ${tlDays(m.start, d.date)} days after submission`);
+      if (m.fallbackDecision) h += mk("dec", m.fallbackDecision, "⚑", `Date of latest decision on PaperPlaza: ${fmt(m.fallbackDecision)} (the paper's Log is not read yet)`);
+      h += mk("fin", m.finalMs, "▣", `Final manuscript received ${fmt(m.finalMs)}`);
+      h += mk("pub", m.forwarded, "★", `Forwarded to the publisher ${fmt(m.forwarded)} · ${tlDays(m.start, m.forwarded)} days after submission`);
+      h += `</div></div>`;
+      if (open) {
+        for (const v of m.versions) {
+          const L = m.lanes.filter((l) => l.v === v).sort((a, b) => (a.req || "9") < (b.req || "9") ? -1 : 1);
+          if (m.versions.length > 1) h += `<div class="tl-row lane"><div class="tl-lab muted small">Version ${esc(v)}</div><div class="tl-chart"></div></div>`;
+          for (const l of L) {
+            const late = l.got && l.due && l.got > l.due;
+            let c = "";
+            if (l.req) c += seg("wait", l.req, l.acc || l.dec || l.can || l.end, `Asked ${fmt(l.req)}${l.acc ? `, agreed ${fmt(l.acc)} (${tlDays(l.req, l.acc)} days)` : l.dec ? `, declined ${fmt(l.dec)} (${tlDays(l.req, l.dec)} days)` : ""}`);
+            if (l.acc) c += seg(late ? "work late" : "work", l.acc, l.got || l.can || l.end, `Reviewing since ${fmt(l.acc)}${l.got ? `, received ${fmt(l.got)} (${tlDays(l.acc, l.got)} days)` : ""}`);
+            c += mk("req", l.req, "•", `Asked ${fmt(l.req)}`) + mk("acc", l.acc, "●", `Agreed ${fmt(l.acc)}`) + mk("decl", l.dec, "✕", `Declined ${fmt(l.dec)}`);
+            c += mk("can", l.can, "○", `Canceled ${fmt(l.can)}${l.acc || l.dec ? "" : " (no answer)"}`);
+            if (l.firstDue && l.firstDue !== l.due) c += mk("due first", l.firstDue, "┆", `First due date ${fmt(l.firstDue)} (extended)`);
+            c += mk("due", l.due, "│", `Due ${fmt(l.due)}`);
+            for (const d of l.conf) c += mk("conf", d, "△", `Confirmation request ${fmt(d)}`);
+            for (const d of l.rem) c += mk("rem", d, "▲", `Review reminder ${fmt(d)}`);
+            c += mk(late ? "got late" : "got", l.got, "■", `Received ${fmt(l.got)}${l.due ? ` · ${late ? `${tlDays(l.due, l.got)} days late` : `${-tlDays(l.due, l.got)} days before the due date`}` : ""}${l.rem.length || l.r.reminders ? ` · ${l.rem.length || l.r.reminders} reminder(s)` : ""}`);
+            h += `<div class="tl-row lane"><div class="tl-lab small" title="${esc(l.r.status_raw)}">${esc(l.r.reviewer)}</div><div class="tl-chart">${c}</div></div>`;
+          }
+        }
+      }
+      return h;
+    }).join("");
+    $("tlBody").innerHTML = `<div class="tl"><div class="tl-axis"><div class="tl-lab"></div><div class="tl-chart">${ticks}</div></div>
+      <div class="tl-over" style="width:${W}px">${grid}</div>${rows}</div>
+      <div class="tl-legend small muted">${Object.entries(TL_PHASES).map(([k, t]) => `<span><span class="tl-key ${k}"></span>${t}</span>`).join("")}
+        <span>◀ submitted · v2 new version · ⚑ decision · ▣ final manuscript · ★ forwarded to the publisher · • asked · △ confirmation request · ● agreed · ✕ declined · ○ canceled · │ due · ▲ reminder · ■ received (red: late)</span></div>
+      <div class="small muted" style="margin-top:4px">Click a paper for its reviewers. The phases of a version: from its submission to the second reviewer agreeing, then to the last review in, then to the decision. Dates come from each paper's Log on PaperPlaza; until it is read, from the review list.</div>`;
+    for (const r of document.querySelectorAll("[data-tl-paper]")) r.onclick = () => { const id = r.dataset.tlPaper; expanded.has(id) ? expanded.delete(id) : expanded.add(id); draw(); };
+  };
+  const drawStats = (ms) => {
+    const years = [...new Set(ms.map((m) => m.start.slice(0, 4)))].sort();
+    const cols = [...years, "All"];
+    const pick = (y) => ms.filter((m) => y === "All" || m.start.startsWith(y));
+    const lanesOf = (y) => pick(y).flatMap((m) => m.lanes);
+    const rowsDef = [
+      ["Submission → first decision", (y) => pick(y).map((m) => (m.decisions.length ? tlDays(m.start, m.decisions[0].date) : null))],
+      ["Submission → final decision (papers decided)", (y) => pick(y).filter((m) => !m.open && m.decisions.length).map((m) => tlDays(m.start, m.decisions[m.decisions.length - 1].date))],
+      ["Submission → forwarded to the publisher", (y) => pick(y).map((m) => (m.forwarded ? tlDays(m.start, m.forwarded) : null))],
+      ["Acceptance → forwarded to the publisher", (y) => pick(y).map((m) => (m.forwarded && m.accepted ? tlDays(m.decisions[m.decisions.length - 1].date, m.forwarded) : null))],
+      ["With the authors (decision → next version)", (y) => pick(y).flatMap((m) => m.stats.map((s) => s.authors))],
+      ["Finding reviewers (to the second agreeing)", (y) => pick(y).flatMap((m) => m.stats.map((s) => s.finding))],
+      ["Under review (to the last review in)", (y) => pick(y).flatMap((m) => m.stats.map((s) => s.review))],
+      ["Last review in → decision", (y) => pick(y).flatMap((m) => m.stats.map((s) => s.deciding))],
+      ["Reviewers' answer (request → agree or decline)", (y) => lanesOf(y).map((l) => (l.req && (l.acc || l.dec) ? tlDays(l.req, l.acc || l.dec) : null))],
+      ["Review time (agreed → received)", (y) => lanesOf(y).map((l) => (l.acc && l.got ? tlDays(l.acc, l.got) : null))],
+      ["Days after the due date (negative: early)", (y) => lanesOf(y).map((l) => (l.got && l.due ? tlDays(l.due, l.got) : null))],
+      ["Requests per version", (y) => pick(y).flatMap((m) => m.stats.map((s) => s.requests))],
+    ];
+    const cell = (q) => (q ? `<strong>${Math.round(q.med)}</strong> <span class="muted">(${Math.round(q.q1)}–${Math.round(q.q3)}, n=${q.n})</span>` : `<span class="muted">–</span>`);
+    const pct = (y) => {
+      const L = lanesOf(y).filter((l) => !l.open || l.acc), n = L.length;
+      if (!n) return `<span class="muted">–</span>`;
+      const a = L.filter((l) => l.acc || l.got).length, d = L.filter((l) => l.dec).length, u = L.filter((l) => l.can && !l.acc && !l.dec).length;
+      return `${Math.round((100 * a) / n)}% / ${Math.round((100 * d) / n)}% / ${Math.round((100 * u) / n)}% <span class="muted">(n=${n})</span>`;
+    };
+    const onTime = (y) => { const L = lanesOf(y).filter((l) => l.got && l.due); return L.length ? `${Math.round((100 * L.filter((l) => l.got <= l.due).length) / L.length)}% <span class="muted">(n=${L.length})</span>` : `<span class="muted">–</span>`; };
+    $("tlBody").innerHTML = `<div class="small muted" style="margin-bottom:6px">Days: median (middle half of the values, number of values), by year of submission. ${ms.length} paper(s) as filtered above.</div>
+      <table class="tl-stats"><thead><tr><th></th>${cols.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>
+      ${rowsDef.map(([t, f]) => `<tr><td>${t}</td>${cols.map((c) => `<td>${cell(tlQuart(f(c)))}</td>`).join("")}</tr>`).join("")}
+      <tr><td>Invitations agreed / declined / unanswered</td>${cols.map((c) => `<td>${pct(c)}</td>`).join("")}</tr>
+      <tr><td>Reviews received by the due date</td>${cols.map((c) => `<td>${onTime(c)}</td>`).join("")}</tr>
+      </tbody></table>`;
+  };
+  const drawReviewers = () => {
+    const q = $("tlQ").value.trim().toLowerCase();
+    const list = (T.reviewers || []).filter((x) => x.record.requests > 0 && (!q || x.name.toLowerCase().includes(q) || x.pin.includes(q)));
+    const r1 = (v, d = 0) => (v === null || v === undefined ? "" : (+v).toFixed(d));
+    const COLS = [
+      ["name", "Reviewer", (x) => esc(x.name) + ` <span class="muted">${esc(x.pin)}</span>`, (x) => x.name.toLowerCase()],
+      ["grade", "Grade", (x) => (x.record.grade ? `<strong class="tl-grade g${x.record.grade}">${x.record.grade}</strong>` : `<span class="muted" title="Too little seen">–</span>`), (x) => x.record.score ?? -1],
+      ["requests", "Requests", (x) => x.record.requests, (x) => x.record.requests],
+      ["answer", "Answers in (days)", (x) => r1(x.record.median_days_to_answer), (x) => x.record.median_days_to_answer ?? 1e9],
+      ["unanswered", "Unanswered", (x) => x.record.unanswered || "", (x) => x.record.unanswered],
+      ["declined", "Declined", (x) => x.record.declined || "", (x) => x.record.declined],
+      ["received", "Received", (x) => x.record.received || "", (x) => x.record.received],
+      ["ontime", "On time", (x) => (x.record.on_time_share === null || x.record.on_time_share === undefined ? "" : `${Math.round(100 * x.record.on_time_share)}% <span class="muted">(${x.record.timed})</span>`), (x) => x.record.on_time_share ?? -1],
+      ["late", "Days late (median)", (x) => r1(x.record.median_days_late), (x) => x.record.median_days_late ?? -1e9],
+      ["rem", "Reminders / review", (x) => r1(x.record.avg_reminders, 1), (x) => x.record.avg_reminders ?? -1],
+      ["ext", "Extended", (x) => x.record.extended || "", (x) => x.record.extended],
+    ];
+    const col = COLS.find((c) => c[0] === sortKey) || COLS[2];
+    list.sort((a, b) => { const va = col[3](a), vb = col[3](b); return (va < vb ? -1 : va > vb ? 1 : 0) * sortDir; });
+    $("tlBody").innerHTML = `<div class="small muted" style="margin-bottom:6px">${list.length} reviewer(s) seen on this site, every journal. Click a column to sort.
+        Grade: A (best) to E, from the share of reviews on time (weight 4), the days to answer a request (2.5: 2 days or less is best, 14 or more worst),
+        requests not left unanswered (2) and reminders per review (1.5: none is best, 3 or more worst). Shown once two requests are finished.</div>
+      <table class="tl-stats tl-rev"><thead><tr>${COLS.map((c) => `<th data-tl-sort="${c[0]}">${c[1]}${c[0] === sortKey ? (sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
+      <tbody>${list.map((x) => `<tr>${COLS.map((c) => `<td>${c[2](x)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+    for (const th of document.querySelectorAll("[data-tl-sort]")) th.onclick = () => { const k = th.dataset.tlSort; sortDir = k === sortKey ? -sortDir : k === "name" || k === "answer" ? 1 : -1; sortKey = k; draw(); };
+  };
+  for (const b of document.querySelectorAll("[data-tl-tab]")) b.onclick = () => { tab = b.dataset.tlTab; draw(); };
+  $("tlShow").onchange = draw; $("tlSpan").onchange = draw; $("tlQ").oninput = draw;
+  $("tlExpand").onclick = () => { const all = model().map((m) => m.p.id); const shut = all.some((id) => !expanded.has(id)); for (const id of all) shut ? expanded.add(id) : expanded.delete(id); $("tlExpand").textContent = shut ? "Hide the reviewers" : "Show every reviewer"; draw(); };
+  window.addEventListener("resize", () => { if (dlg.open && $("tlBody")) draw(); });
+  draw();
+  // The Logs not read yet (or out of date), one paper at a time; Stop keeps what was read.
+  const todo = (T.to_read || []).filter((id) => papers.some((p) => p.id === id));
+  if (!todo.length) return;
+  $("tlStop").classList.remove("hidden");
+  $("tlStop").onclick = () => { stop = true; };
+  let failed = 0;
+  for (let i = 0; i < todo.length && !stop; i++) {
+    $("tlRead").textContent = `Reading the papers' logs from PaperPlaza: ${i + 1} of ${todo.length}…`;
+    try { logs[todo[i]] = (await api("timeline_log", { paper_id: todo[i] })).events || []; } catch (e) { failed++; }
+    if (dlg.open) draw();
+  }
+  if (!dlg.open) return;
+  $("tlStop").classList.add("hidden");
+  try { const again = await api("timeline"); T.seen = again.seen; T.reviewers = again.reviewers; } catch { /* keep the first */ }
+  $("tlRead").textContent = stop ? "Stopped: the other logs are read next time." : failed ? `${failed} log(s) could not be read; they are tried again next time.` : "";
+  draw();
+}
+
 function calendarWindow() { popOut("calendar", {}, "Calendar", [1180, 820], () => calendarForm()); }
 async function calendarForm() {
   let sel = today(), month = sel.slice(0, 7), ev = new Map(), seq = 0, wheel = 0;
@@ -3782,12 +4257,14 @@ async function bootView() {
     inspect: () => inspect(PARAMS.get("review")),
     myhistory: () => myHistory(PARAMS.get("review")),
     invite: () => invitationForm(PARAMS.get("review")),
+    delegate: () => delegateForm(PARAMS.get("review")),
     write: () => writeForm(PARAMS.get("review")),
     paper: () => paperDetails(PARAMS.get("paper")),
     staff: () => staffForm(PARAMS.get("paper")),
     settings: () => settingsForm(PARAMS.get("tab") || ""),
     site: () => siteForm(PARAMS.get("kind"), ids),
     calendar: () => calendarForm(),
+    timeline: () => timelineForm(),
     decision: () => decisionForm(PARAMS.get("paper")),
     history: () => historyForm(PARAMS.get("paper"), { sub: PARAMS.get("sub") || "", ver: PARAMS.get("ver") || "" }),
     revision: () => revisionForm(PARAMS.get("paper")),
