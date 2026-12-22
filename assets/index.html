@@ -1580,13 +1580,13 @@ function reviewMenu(e, rid) {
 function assignmentMenu(e, id) {
   const a = aFind(id);
   if (!a) return;
-  const canAnswer = a.other_actions.includes(`Confirm${a.review_id}`), canWrite = a.other_actions.includes(`Review${a.review_id}`) || a.other_actions.includes(`ReviewPaper${a.review_id}`);
+  const canAnswer = a.other_actions.includes(`Confirm${a.review_id}`), canWrite = (a.other_actions.includes(`Review${a.review_id}`) || a.other_actions.includes(`ReviewPaper${a.review_id}`)) && !/^(submitted|received|cancel|declin)/i.test(a.state);
   openMenu(e, [
     ...(canAnswer ? [{ label: "Accept or decline…", disabled: viewerNote(), run: () => popOut("invite", { review: id }, `Review invitation — ${a.number}`, [900, 900], () => invitationForm(id)) }] : []),
     ...(canWrite ? [{ label: "Write the review…", run: () => popOut("write", { review: id }, `Review of ${a.number}`, [1100, 1000], () => writeForm(id)) }] : []),
     ...(a.other_actions.includes(`Delegate${a.review_id}`) ? [{ label: "Delegate reviewer…", run: () => popOut("delegate", { review: id }, `Delegate reviewer — ${a.number}`, [900, 820], () => delegateForm(id)) }] : []),
     { label: "Open the paper (files)…", disabled: a.details_cmd ? "" : "No link to the files in the workspace", run: () => submissionFiles(id) },
-    { label: "Read the reviews", disabled: a.can_inspect ? "" : a.venue ? "For conferences, PaperPlaza shows the other reviews in your review once the decision is sent" : "Available once your review is submitted", run: () => popOut("inspect", { review: id }, `Reviews of ${a.number}`, [960, 980], () => inspect(id)) },
+    { label: "Read the reviews", disabled: a.can_inspect ? "" : "Available once your review is submitted", run: () => popOut("inspect", { review: id }, `Reviews of ${a.number}`, [960, 980], () => inspect(id)) },
     { label: "History of this paper…", disabled: a.venue ? "Not available for conferences yet" : "", run: () => popOut("myhistory", { review: id }, `History of ${a.number}`, [1000, 1000], () => myHistory(id)) },
     { label: "Details and status", run: () => assignmentDetails(id) },
     { label: `E-mail ${a.requested_by}`, disabled: a.requester_email ? "" : "No e-mail address shown", run: () => {
@@ -1800,7 +1800,7 @@ async function inspect(id) {
     const { inspection: x } = await api("inspect", a ? aReq(a) : { review_id: id });
     if (!$("rvMsg")) return;
     $("rvMsg").outerHTML = kv([["Title", esc(x.title)], ["Authors", esc(x.authors)], ["Current version", esc(x.current_version)], ["Status", esc(x.current_status)], ["Type", esc(x.kind)]]) +
-      `<div class="muted small">You may only see the reviews of the versions you reviewed yourself.</div>` +
+      `<div class="muted small">${a && a.venue ? "Your review is shown; the conference adds the other reviews and the decision once the decision is sent to the authors." : "You may only see the reviews of the versions you reviewed yourself."}</div>` +
       (x.versions.map((v) => `<h4 style="margin:16px 0 4px">${esc(v.heading)}</h4>` +
         v.reviews.map((r) => `<div class="item ${r.mine ? "good" : ""}"><div><strong>Reviewer ${esc(r.reviewer_no)}</strong>${r.mine ? " (you)" : ""} <span class="muted small">· review ${esc(r.review_id)} · recommendation ${esc(r.recommendation || "none")}</span></div>${r.comments ? longText(r.comments) : `<div class="muted small">No comments to the author.</div>`}</div>`).join("") +
         v.decisions.map((d) => `<div class="note small">${esc(d)}</div>`).join("")).join("") || `<div class="muted">No reviews can be shown.</div>`);

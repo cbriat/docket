@@ -636,8 +636,11 @@ and their reviews written as for the journals: right-click → *Accept or
 decline…* (to accept, tick the conference's confidentiality agreement; other
 requests on the same page stay on "I will decide later"), *Write the
 review…* (the conference's own form: Save keeps a draft, Submit sends it),
-*Open the paper (files)…*. The other reviews and *History of this paper* are
-not shown for conferences. Once a conference review is accepted, *Delegate reviewer…*
+*Open the paper (files)…*. Once your review is submitted, *Read the reviews*
+shows the conference's overview: your review (grade, category, comments to
+the author) and the decision, and the other reviews once the conference
+shows them (after the decision is sent). *History of this paper* is not
+offered for conferences. Once a conference review is accepted, *Delegate reviewer…*
 finds a delegate (a doctoral student, a junior colleague) by surname or PIN,
 checks the PIN (name and e-mail), saves them as the review's delegate or
 removes them. Saving sends nothing: the invitation is sent on PaperCept
@@ -833,6 +836,7 @@ Not supported yet, for lack of saved pages:
   files); the reviewer's file list has only been seen empty;
 - reviewer actions (accept, decline, submit a review);
 - sending a conference delegate's invitation (done on the site for now);
+- a conference's reviews overview after a decision (only seen before one);
 - what a conference shows after a review is saved or submitted (checked by
   reading the form or the workspace again), and a conference request declined;
 - editor pages on ifac-sms.org and controls.papercept.net (only their Access

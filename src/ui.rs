@@ -2807,7 +2807,7 @@ mod tests {
         let h = app.api("my_history", json!({"review_id": rows[0]["review_id"], "journal": code})).unwrap();
         assert!(!h["mine"].as_array().unwrap().is_empty() && h["inspection"].is_null(), "{h}");
         let e = app.session.as_mut().unwrap().inspect_reviews(rows[0]["review_id"].as_str().unwrap()).unwrap_err().to_string();
-        assert!(e.contains("conference reviews"), "{e}");
+        assert!(e.contains("does not offer"), "a canceled conference review has no reviews to show: {e}");
         let conf_now = app.api("load", json!({"include_all": false})).unwrap();
         assert_eq!(conf_now["assignments"].as_array().unwrap().len(), xn("conferences.rows") - xn("conferences.canceled"));
         assert_eq!(app.session.as_ref().unwrap().journal.as_ref().unwrap().code, code, "still in the conference");

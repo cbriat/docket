@@ -1543,6 +1543,23 @@ fn conference_reviewing() {
     let _ = s.save_review(&rid, &values, None, false, true);
     assert!(posted(before).iter().any(|b| b.contains("name=\"Submit\"") && b.contains("Fine.")), "submitted");
 
+    // A submitted review: its "Review" link shows the reviews overview (yours
+    // only until the decision is sent).
+    let srid = x("ecc.submitted_review");
+    assert!(rows.iter().find(|a| a.review_id == srid).unwrap().can_inspect && !req.can_inspect);
+    let o = crate::papercept::parse_conf_review_overview(&read("ecc.overview", "reviewersreviewinfo.pl", site), &srid).unwrap();
+    assert!(!o.title.is_empty() && !o.authors.is_empty() && !o.number.is_empty());
+    let mine: Vec<_> = o.versions[0].reviews.iter().filter(|r| r.mine).collect();
+    assert_eq!(mine.len(), 1);
+    assert!(!mine[0].recommendation.is_empty() && mine[0].comments.len() > 50 && !mine[0].reviewer_no.is_empty());
+    assert_eq!(o.versions[0].decisions, vec!["No decision has been taken on this submission".to_string()]);
+    assert!(crate::papercept::parse_conf_review_overview(&read("ecc.overview", "reviewersreviewinfo.pl", site), "1").is_none(), "not that review's page");
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    let i = s.inspect_reviews(&srid).unwrap();
+    assert_eq!(i.versions[0].reviews.iter().filter(|r| r.mine).count(), 1);
+    s.set_page_for_test(read("ecc.pending", "revspace.pl", &base));
+    assert!(format!("{:#}", s.inspect_reviews(&rid).unwrap_err()).contains("not submitted"), "an open review has no overview yet");
+
     // A delegate reviewer (once the review is accepted): the page, a look-up, a
     // PIN checked, saved and removed again.
     let confirmed = || read("ecc.confirmed", "revspace.pl", &base);

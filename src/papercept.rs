@@ -1629,7 +1629,15 @@ impl Session {
     /// them in the Reviewer's workspace.
     pub fn inspect_reviews(&mut self, review_id: &str) -> Result<Inspection> {
         if self.in_conference() {
-            bail!("Docket does not show the other reviews of conference reviews: on PaperPlaza, Review shows them once the decision is sent");
+            // A submitted review's "Review" link opens the conference's reviews overview.
+            let cmd = format!("ReviewPaper{review_id}");
+            self.find_in_reviewer_workspace(&cmd)?;
+            self.cmd(&cmd)?;
+            let p = self.current()?;
+            if p.form().is_some_and(|f| f.action.ends_with("/reviewform.pl")) {
+                bail!("your review is not submitted yet: the conference shows the reviews once it is");
+            }
+            return parse_conf_review_overview(p, review_id).ok_or_else(|| anyhow!("opened '{}' instead of the reviews of review {review_id}", p.title));
         }
         let cmd = format!("Inspect{review_id}");
         self.find_in_reviewer_workspace(&cmd)?;
@@ -2213,6 +2221,63 @@ pub fn parse_review_form(page: &Page) -> Option<ReviewForm> {
 
 static INVITE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Submission number (\S+?),?\s+Version (\d+)").unwrap());
 
+/// A conference's "Acceptance Decision and Reviews of Submission" page
+/// (reviewersreviewinfo.pl), opened by a submitted review's "Review" link:
+/// the decision (or that none was taken yet) and the reviews it shows (yours,
+/// and the others once the decision is sent).
+pub fn parse_conf_review_overview(page: &Page, review_id: &str) -> Option<Inspection> {
+    page.form().filter(|f| f.action.ends_with("/reviewersreviewinfo.pl"))?;
+    let doc = page.doc();
+    let mut out = Inspection { number: page.hidden("Number").unwrap_or_default(), ..Default::default() };
+    // The decision: the text after its heading, up to the reviews.
+    let text = page.text().replace('\u{a0}', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let decision = text
+        .split_once("Publication Decision")
+        .map(|(_, rest)| {
+            let lower = rest.to_ascii_lowercase();
+            ["reviews of this submission", "details of my review"].iter().filter_map(|k| lower.find(k)).min().map_or(rest, |i| &rest[..i]).trim().to_string()
+        })
+        .unwrap_or_default();
+    for tr in doc.select(&sel("tr")) {
+        let cs = cells(&tr);
+        if cs.len() == 2 && cs[0].id() != cs[1].id() {
+            match element_text(&cs[0]).as_str() {
+                "Title" if out.title.is_empty() => out.title = element_text(&cs[1]),
+                "Authors" | "Authors or proposers" if out.authors.is_empty() => out.authors = element_text(&cs[1]),
+                _ => {}
+            }
+        }
+    }
+    let mut reviews: Vec<SharedReview> = Vec::new();
+    for table in doc.select(&sel("table")) {
+        let rows = crate::page::direct_rows(&table);
+        let Some(head) = rows.iter().position(|r| {
+            let t: Vec<String> = cells(r).iter().map(|c| element_text(c)).collect();
+            ["Reviewer number", "Review ID", "Overall assessment"].iter().all(|k| t.iter().any(|x| x == k))
+        }) else { continue };
+        let names: Vec<String> = cells(&rows[head]).iter().map(|c| element_text(c)).collect();
+        let col = |k: &str| names.iter().position(|x| x == k);
+        for r in &rows[head + 1..] {
+            let cs = cells(r);
+            let at = |i: Option<usize>| i.and_then(|i| cs.get(i)).map(|c| element_text(c)).unwrap_or_default();
+            let id = at(col("Review ID"));
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) || reviews.iter().any(|x| x.review_id == id) {
+                continue;
+            }
+            let consider = at(col("Consider as"));
+            let grade = at(col("Overall assessment"));
+            let recommendation = if consider.is_empty() { grade } else { format!("{grade} · consider as {consider}") };
+            let comments = col("Comments to the author").and_then(|i| cs.get(i)).map(cell_text).unwrap_or_default();
+            reviews.push(SharedReview { mine: id == review_id, review_id: id, reviewer_no: at(col("Reviewer number")), recommendation, comments });
+        }
+    }
+    if !reviews.iter().any(|r| r.mine) {
+        return None;
+    }
+    out.versions = vec![VersionReviews { heading: "Reviews".to_string(), reviews, decisions: if decision.is_empty() { Vec::new() } else { vec![decision] } }];
+    Some(out)
+}
+
 static DELEGATE_ENTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"javascript:enter\('(\d+)'").unwrap());
 static DELEGATE_DONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"The delegate[^.]{0,60}?successfully \w+").unwrap());
 
@@ -2531,6 +2596,8 @@ pub fn parse_conference_assignments(page: &Page, code: &str, venue: &str) -> Vec
             s.date = None;
         }
         let open = state_is_open(&s.state);
+        // Submitted, its "Review" link shows the reviews overview.
+        let can_inspect = s.state == "Submitted" && commands_in(row).contains(&format!("ReviewPaper{review_id}"));
         out.push(Assignment {
             journal: code.to_string(),
             venue: venue.to_string(),
@@ -2553,7 +2620,7 @@ pub fn parse_conference_assignments(page: &Page, code: &str, venue: &str) -> Vec
             due: s.due,
             reminders: s.reminders,
             recommendation: String::new(),
-            can_inspect: false,
+            can_inspect,
             // The submission's file list ("Download").
             details_cmd: commands_in(row).into_iter().find(|c| c.starts_with("Download")).unwrap_or_default(),
             other_actions: commands_in(row),
